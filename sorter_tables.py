@@ -22,9 +22,15 @@ def canonical(value):
 TABLES = {
     'SorterTbl': ('Sorter Brain', ('Client', 'Document Type', 'Institution/provider',
                                  'Name on document', 'Account/Employer Identifier', 'Rename')),
+
     'PathTbl': ('Pathfinder 3e', ('Client', 'Document Type', 'Pathway',
                                 'Path Sequence', 'Fiscal Year Start')),
 }
+
+
+# v0.9: the File Type column is optional for old workbooks but read and
+# preserved whenever it exists in the user's SorterTbl.
+OPTIONAL_COLUMNS = {'SorterTbl': ('File Type',), 'PathTbl': ()}
 
 
 @dataclass
@@ -56,7 +62,7 @@ def locate(wb, table_name):
     if missing:
         raise ValueError(f'{table_name} missing columns: {", ".join(missing)}')
     # Detect unwanted renamed/misplaced table columns without relying on column order.
-    columns = {h: found[canonical(h)] for h in headers}
+    columns = {h: found[canonical(h)] for h in (*headers, *OPTIONAL_COLUMNS[table_name]) if canonical(h) in found}
     return ws, table, (min_col, min_row, max_col, max_row), columns
 
 
@@ -98,9 +104,15 @@ def save_table(grid: TableGrid, incoming: list[dict]) -> Path:
         ws, table, (min_col, min_row, max_col, max_row), columns = locate(wb, name)
         if ws.title != grid.sheet_name or min_row != grid.start_row:
             raise ValueError('Excel table moved or changed; reload before saving')
+        # Only write managed columns that physically exist; never discard File Type.
+        # A legacy table lacking File Type must be upgraded in Excel before
+        # users can set a nonblank value through the GUI.
+        optional_missing = set(OPTIONAL_COLUMNS[name]) - set(columns)
+        if any(str(obj.get(h, '') or '').strip() for obj in incoming for h in optional_missing):
+            raise ValueError('Add the File Type column to SorterTbl in Excel before saving file-type rules.')
         sanitized = []
         for obj in incoming:
-            row = {h: str(obj.get(h, '') or '').strip() for h in headers}
+            row = {h: str(obj.get(h, '') or '').strip() for h in columns}
             if any(row.values()):
                 sanitized.append(row)
         new_end = min_row + max(1, len(sanitized))

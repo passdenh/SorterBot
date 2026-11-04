@@ -1,0 +1,20 @@
+{
+  "brain_path": "demo_v08/Sorter Brain DEMO.xlsx",
+  "source_override": "demo_v08/Sorter Stomach",
+  "source_folder": "",
+  "destination_root": "demo_v08/Client Files",
+  "reports_folder": "demo_v08/Reports",
+  "default_month_style": "##-MMM",
+  "default_trust_mode": false,
+  "allow_absolute_paths": true,
+  "document_type_aliases": {
+    "bank statement": [
+      "account statement",
+      "monthly statement"
+    ],
+    "payroll register": [
+      "payroll report"
+    ]
+  },
+  "enable_ocr": false
+}

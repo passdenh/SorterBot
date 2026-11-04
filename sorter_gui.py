@@ -143,11 +143,11 @@ class SorterApp(tk.Tk):
         self.brain_status = tk.StringVar(value='Click Reload from Excel to view rules.')
         ttk.Label(self.brain_tab, textvariable=self.brain_status, font=('Segoe UI', 10)).pack(anchor='w', pady=(0, 6))
         labels = tuple(COLUMN_LABELS[k] for k in COLUMNS)
-        sizes = (160, 160, 180, 170, 200, 260)
+        sizes = (150, 150, 85, 170, 165, 200, 260)
         self.brain_table = self.make_table(self.brain_tab, COLUMNS, labels, sizes)
         self.brain_table.bind('<Double-1>', lambda _: self.edit_selected())
         ttk.Label(self.brain_tab,
-                  text='Identification uses Client, Document Type, Institution/provider, Name on document, Account/Employer Identifier and Rename. Routing is configured in the adjacent PathTbl tab.',
+                  text='File Type (PDF or Excel) narrows the rule set; Document Type is the output category. Routing is configured in the adjacent PathTbl tab.',
                   wraplength=1050, foreground='#555555').pack(anchor='w', pady=8)
 
     def inspect_brain_structure(self):
@@ -361,6 +361,21 @@ class SorterApp(tk.Tk):
     def build_settings_tab(self):
         ttk.Label(self.settings_tab, text='Automation settings',
                   font=('Segoe UI', 13, 'bold')).pack(anchor='w', pady=(0, 12))
+        root_frame = ttk.LabelFrame(self.settings_tab, text='Approved client storage base', padding=10)
+        root_frame.pack(fill='x', pady=(0, 12))
+        ttk.Label(root_frame, text='Use the existing parent of your clients folders (e.g. your OneDrive company root).\n'
+                                   'PathTbl destinations must be beneath it. The Brain, Stomach and Reports can also live '
+                                   'beneath this root, but PathTbl must never point into those operating folders.',
+                  wraplength=900).pack(anchor='w', pady=(0, 7))
+        root_row = ttk.Frame(root_frame)
+        root_row.pack(fill='x')
+        self.approved_root = tk.StringVar(value=self.data.get('destination_root', ''))
+        ttk.Entry(root_row, textvariable=self.approved_root).pack(side='left', fill='x', expand=True, padx=(0, 8))
+        ttk.Button(root_row, text='Browse...', command=lambda: self.browse(self.approved_root, 'dir', 'destination_root')).pack(side='right')
+        ttk.Label(self.settings_tab, text='PDF reading', font=('Segoe UI', 11, 'bold')).pack(anchor='w', pady=(6, 6))
+        self.enable_ocr = tk.BooleanVar(value=bool(self.data.get('enable_ocr', False)))
+        ttk.Checkbutton(self.settings_tab, text='Enable optional local OCR fallback (requires approved Tesseract setup)',
+                        variable=self.enable_ocr).pack(anchor='w', pady=(0, 10))
         self.default_trust = tk.BooleanVar(value=bool(self.data.get('default_trust_mode', False)))
         ttk.Checkbutton(self.settings_tab, text='Default Trust Mode for Power Automate launches',
                         variable=self.default_trust).pack(anchor='w', pady=(0, 12))
@@ -400,6 +415,7 @@ class SorterApp(tk.Tk):
                 if not folder.is_dir():
                     raise ValueError('Approved storage base must already exist and be a directory.')
                 self.data['destination_root'] = var.get().strip()
+                self.approved_root.set(var.get().strip())
                 self.data['allow_absolute_paths'] = True
                 self.save()
                 dialog.destroy()
@@ -462,6 +478,8 @@ class SorterApp(tk.Tk):
         d['allow_absolute_paths'] = True  # Only within IT-approved storage base.
         d['default_month_style'] = self.month_style.get()
         d['default_trust_mode'] = bool(self.default_trust.get())
+        d['destination_root'] = self.approved_root.get().strip()
+        d['enable_ocr'] = bool(self.enable_ocr.get())
         return d
 
     def save(self):
@@ -803,7 +821,7 @@ class SorterApp(tk.Tk):
         dialog.title('Edit Brain rule' if editing else 'Add Brain rule')
         dialog.transient(self)
         dialog.grab_set()
-        dialog.geometry('760x540')
+        dialog.geometry('760x585')
         body = ttk.Frame(dialog, padding=14)
         body.pack(fill='both', expand=True)
         widgets = {}

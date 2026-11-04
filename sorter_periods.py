@@ -10,7 +10,7 @@ from __future__ import annotations
 import calendar
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 
@@ -47,6 +47,7 @@ class PeriodChoice:
     month: int
     evidence: str
     day: int | None = None  # Actual day printed in document; never infer from month alone.
+    date_for_filename: date | None = None  # May be in following month for credit cards.
 
     @property
     def iso(self) -> str:
@@ -54,9 +55,18 @@ class PeriodChoice:
 
     @property
     def naming_date(self) -> str:
-        if self.day is None:
-            raise ReviewNeeded('Exact statement/period-ending day not found; verify full date in Correct Destination')
-        return f'{self.month}.{self.day}.{self.year:04d}'
+        value = self._document_date
+        if value is None:
+            raise ReviewNeeded('Exact statement/report date not found; verify full date in Correct Destination')
+        return f'{value.month}.{value.day}.{value.year:04d}'
+
+    @property
+    def _document_date(self) -> date | None:
+        return self.date_for_filename or (date(self.year, self.month, self.day) if self.day is not None else None)
+
+    @property
+    def actual_date_iso(self) -> str:
+        return self._document_date.isoformat() if self._document_date else ''
 
 
 def fiscal_start(value: object) -> int:
@@ -252,3 +262,80 @@ def select_month_folder(base: Path, year_name: str, month: int, default_style: s
     val = calendar.month_abbr[month] if typ == 'short' else calendar.month_name[month]
     val = val.upper() if casing == 'upper' else val.lower() if casing == 'lower' else val
     return f'{month:02d}-{val}'
+
+
+# Document-type specific date policies. Document Type is assigned by SorterTbl.
+
+LETTER_DATE_LABEL = re.compile(r'(?i)\b(?:letter\s+date|issue\s+date|date\s+issued|dated|date)\s*[:#-]?\s*')
+CREDIT_RANGE_LABEL = re.compile(r'(?i)\b(?:statement\s+period|billing\s+period|billing\s+cycle|period\s+covered|billing\s+dates)\b\s*[:#-]?\s*')
+
+
+def extract_letter_date(raw_text: str) -> PeriodChoice:
+    """A transfer letter has a dated event, rather than a statement period.
+
+    Only accept a full labeled date; generic dates elsewhere are not sufficient.
+    """
+    dates = set()
+    evidences = []
+    for line in raw_text.splitlines():
+        m = LETTER_DATE_LABEL.search(line)
+        if not m:
+            continue
+        values = [d for d, _, _, explicit in _dates(line[m.end():]) if explicit]
+        # One date per labeled line, never multiple contradictory dates.
+        if len({v.isoformat() for v in values}) > 1:
+            raise ReviewNeeded('Transfer letter contains conflicting dates on a labeled line')
+        if values:
+            dates.add(values[0])
+            evidences.append(line.strip()[:140])
+    if len(dates) != 1:
+        raise ReviewNeeded('Transfer letter needs one unambiguous labeled issue/letter date')
+    value = next(iter(dates))
+    return PeriodChoice(value.year, value.month, 'LETTER DATE: ' + evidences[0],
+                        value.day, date_for_filename=value)
+
+
+def extract_cc_period(raw_text: str) -> PeriodChoice:
+    """Month containing most days of explicit full billing date range, inclusive.
+
+    Keep billing closing date for renaming; hold ties/missing boundaries.
+    """
+    ranges = set()
+    for line in raw_text.splitlines():
+        m = CREDIT_RANGE_LABEL.search(line)
+        if not m:
+            continue
+        found = [(d, explicit) for d, _, _, explicit in _dates(line[m.end():])]
+        if len(found) != 2 or not all(explicit for _, explicit in found):
+            continue
+        start, finish = found[0][0], found[1][0]
+        if finish < start or (finish - start).days > 65:
+            raise ReviewNeeded('Credit card billing period range is reversed or unusually long')
+        ranges.add((start, finish))
+    if len(ranges) != 1:
+        raise ReviewNeeded('CC Statement needs one explicit full billing period start/end range')
+    start, finish = next(iter(ranges))
+    count = {}
+    d = start
+    while d <= finish:
+        key = (d.year, d.month)
+        count[key] = count.get(key, 0) + 1
+        d += timedelta(days=1)
+    most = max(count.values())
+    winners = [key for key, days in count.items() if days == most]
+    if len(winners) != 1:
+        raise ReviewNeeded('CC Statement billing period is split evenly between months')
+    year, month = winners[0]
+    return PeriodChoice(year, month, f'CC BILLING PERIOD: {start.isoformat()} through {finish.isoformat()}, '
+                       f'{most} days in {year:04d}-{month:02d}', finish.day,
+                       date_for_filename=finish)
+
+
+def extract_document_period(raw_text: str, document_type: str,
+                            custom_label: str = '') -> PeriodChoice:
+    category = re.sub(r'\s+', ' ', document_type.strip().casefold())
+    if category in {'cc statement', 'credit card statement', 'credit card statements', 'cc statements'}:
+        return extract_cc_period(raw_text)
+    if category in {'transfer letter', 'transfer letters', 'schwab letter'}:
+        return extract_letter_date(raw_text)
+    return extract_period(raw_text, custom_label)

@@ -1,4 +1,4 @@
-"""Sorter Bot v0.8 — conservative, offline-first sorting engine.
+"""Sorter Bot v0.9 — conservative, offline-first sorting engine.
 
 All client documents remain on the computer running this code. No network calls.
 """
@@ -27,13 +27,14 @@ from pypdf import PdfReader
 
 APP_ROOT = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False)
             else Path(__file__).resolve().parent)
-SUPPORTED_TYPES = {'.pdf', '.xlsx', '.xlsm', '.csv', '.txt'}
+SUPPORTED_TYPES = {'.pdf', '.xlsx', '.xlsm', '.xls', '.csv', '.txt'}
 HEADERS = {
     'client': ('client',), 'document_type': ('document type',),
+    'file_type': ('file type',),
     'provider': ('institution/provider',), 'name_on_document': ('name on document',),
     'identifier': ('account/employer identifier',), 'rename_prefix': ('rename',),
 }
-REQUIRED_HEADERS = set(HEADERS)
+REQUIRED_HEADERS = set(HEADERS) - {'file_type'}
 CSV_COLUMNS = ['timestamp', 'run_id', 'status', 'source_filename', 'source_path', 'target_filename',
                'target_path', 'client', 'document_type', 'document_period', 'document_date', 'period_evidence', 'year_folder', 'month_folder',
                'rule_row', 'path_sequence', 'match_evidence', 'reason', 'sha256', 'review_decision', 'original_review_reason', 'reviewed_by', 'reviewed_at', 'routing_source', 'manual_correction', 'review_notes',
@@ -136,9 +137,18 @@ def clean(v: object) -> str:
 
 def parse_file_type(file_type: str) -> str:
     value = file_type.strip().casefold().lstrip('.')
-    aliases = {'excel': 'xlsx', 'spreadsheet': 'xlsx', 'acrobat': 'pdf', 'adobe pdf': 'pdf',
-               'pdf document': 'pdf', 'text': 'txt'}
+    aliases = {'excel': 'excel', 'spreadsheet': 'excel', 'xls': 'excel',
+               'xlsx': 'excel', 'xlsm': 'excel', 'csv': 'excel',
+               'acrobat': 'pdf', 'adobe pdf': 'pdf', 'pdf document': 'pdf',
+               'text': 'txt'}
     return aliases.get(value, value)
+
+
+def file_type_compatible(rule_file_type: str, extension: str) -> bool:
+    configured = parse_file_type(rule_file_type)
+    ext = extension.casefold().lstrip('.')
+    return (not configured or configured == ext or
+            (configured == 'excel' and ext in {'xlsx', 'xlsm', 'xls', 'csv'}))
 
 
 def read_named_source(workbook) -> str:
@@ -168,7 +178,8 @@ def find_brain_sheet(workbook, sheet_hint: str = ''):
     mapping = {key: columns[label] - 1 for key, label in {
         'client': 'Client', 'document_type': 'Document Type',
         'provider': 'Institution/provider', 'name_on_document': 'Name on document',
-        'identifier': 'Account/Employer Identifier', 'rename_prefix': 'Rename'
+        'identifier': 'Account/Employer Identifier', 'rename_prefix': 'Rename',
+        'file_type': 'File Type'
     }.items()}
     return ws, row, mapping
 
@@ -188,7 +199,7 @@ def read_rules(brain: Path, sheet_hint: str = '') -> tuple[list[Rule], str]:
             if not row['Rename']:
                 raise ValueError(f'SorterTbl row {row["_excel_row"]}: Rename required')
             rules.append(Rule(
-                client=row['Client'], document_type=row['Document Type'], file_type='',
+                client=row['Client'], document_type=row['Document Type'], file_type=row.get('File Type', ''),
                 provider=row['Institution/provider'], name_on_document=row['Name on document'],
                 identifier=row['Account/Employer Identifier'], rename_prefix=row['Rename'],
                 pathway='', rule_row=f'Sorter Brain!{row["_excel_row"]}'))
@@ -204,42 +215,139 @@ def client_fiscal_starts(rules: list[Rule]) -> dict[str, int]:
     return {}
 
 
-def extract_document(path: Path, max_pdf_pages: int = 12, max_sheet_cells: int = 6000) -> str:
-    """Read local text. Scanned image PDFs deliberately return empty/unmatched."""
+def extract_document(path: Path, max_pdf_pages: int = 12,
+                     max_sheet_cells: int = 6000, enable_ocr: bool = False) -> str:
+    """Local-only staged extraction; focus first page and avoid slow full-workbook scans.
+
+    pypdf native extraction -> PyMuPDF alternative -> optional *local* OCR.
+    Encrypted PDFs that cannot open with an empty password are held for review.
+    OCR requires an approved Tesseract/tessdata setup; never sends data to cloud.
+    """
     ext = path.suffix.lower()
-    # Evidence must come from document contents, never just a suggestive filename.
     texts: list[str] = []
     if ext == '.pdf':
-        reader = PdfReader(str(path))
-        if reader.is_encrypted:
-            raise ValueError('Encrypted PDF; manual review required')
-        for page in reader.pages[:max_pdf_pages]:
-            texts.append(page.extract_text() or '')
-    elif ext in ('.xlsx', '.xlsm'):
+        pypdf_problem = None
+        try:
+            reader = PdfReader(str(path), strict=False)
+            if reader.is_encrypted:
+                try:
+                    unlocked = reader.decrypt('')
+                except Exception as error:
+                    raise ReviewNeeded('PDF requires a password or unsupported encryption') from error
+                if not unlocked:
+                    raise ReviewNeeded('PDF requires a password; leave unsorted for review')
+            for page in reader.pages[:max_pdf_pages]:
+                try:
+                    texts.append(page.extract_text(extraction_mode='plain') or '')
+                except Exception:
+                    texts.append('')
+        except ReviewNeeded:
+            raise
+        except Exception as exc:
+            pypdf_problem = exc
+        native = '\n'.join(texts)
+        # PyMuPDF handles some PDFs with a broken text order or unusual fonts.
+        # Try it only for sparse output, and preserve the pypdf text if better.
+        if len(normalize(native)) < 30:
+            try:
+                import pymupdf
+                with pymupdf.open(str(path)) as pdf:
+                    if pdf.needs_pass and not pdf.authenticate(''):
+                        raise ReviewNeeded('PDF requires a password; leave unsorted for review')
+                    text_parts = [page.get_text('text', sort=True) or ''
+                                  for page in list(pdf)[:max_pdf_pages]]
+                    alternative = '\n'.join(text_parts)
+                    if len(normalize(alternative)) > len(normalize(native)):
+                        native = alternative
+                    if enable_ocr and len(normalize(native)) < 30:
+                        ocr_parts = []
+                        for page in list(pdf)[:min(2, max_pdf_pages)]:
+                            try:
+                                ocr_page = page.get_textpage_ocr(language='eng', dpi=200, full=True)
+                                ocr_parts.append(page.get_text('text', textpage=ocr_page))
+                            except Exception as exc:
+                                raise ReviewNeeded('Local OCR unavailable or failed; install approved Tesseract and language data') from exc
+                        ocr = '\n'.join(ocr_parts)
+                        if len(normalize(ocr)) > len(normalize(native)):
+                            native = ocr
+            except ReviewNeeded:
+                raise
+            except ImportError:
+                # PyMuPDF is an installable dependency, but a missing alternative
+                # should not prevent processing a legible pypdf result.
+                pass
+            except Exception as exc:
+                if pypdf_problem is not None and not native:
+                    raise ReviewNeeded(f'PDF text reader could not open document ({type(exc).__name__}); inspect locally') from exc
+        return native
+    if ext in ('.xlsx', '.xlsm'):
         wb = load_workbook(path, read_only=True, data_only=True)
         try:
             remaining = max_sheet_cells
             for ws in wb.worksheets:
                 texts.append(ws.title)
                 for row in ws.iter_rows(values_only=True):
+                    rendered = []
                     for v in row:
-                        if v is not None:
-                            texts.append(str(v))
-                        remaining -= 1
                         if remaining <= 0:
                             break
+                        if v is not None:
+                            rendered.append(str(v))
+                        remaining -= 1
+                    if rendered:
+                        texts.append('  '.join(rendered))
                     if remaining <= 0:
                         break
                 if remaining <= 0:
                     break
         finally:
             wb.close()
+    elif ext == '.xls':
+        try:
+            import xlrd
+        except ImportError as exc:
+            raise ReviewNeeded('Legacy XLS reader not installed (run pip install -r requirements.txt)') from exc
+        book = xlrd.open_workbook(str(path), on_demand=True)
+        try:
+            remaining = max_sheet_cells
+            for ws in book.sheets():
+                texts.append(ws.name)
+                for row_num in range(ws.nrows):
+                    if remaining <= 0:
+                        break
+                    stop = min(ws.ncols, remaining)
+                    row = [str(ws.cell_value(row_num, c)) for c in range(stop)
+                           if ws.cell_value(row_num, c) not in ('', None)]
+                    if row:
+                        texts.append('  '.join(row))
+                    remaining -= stop
+                if remaining <= 0:
+                    break
+        finally:
+            book.release_resources()
     elif ext in ('.txt', '.csv'):
-        with path.open('r', encoding='utf-8-sig', errors='replace') as f:
-            texts.append(f.read(200_000))
+        with path.open('r', encoding='utf-8-sig', errors='replace') as file:
+            texts.append(file.read(200_000))
     else:
-        raise ValueError(f'Unsupported format {ext} (PDF, XLSX, XLSM, CSV, TXT only)')
+        raise ReviewNeeded(f'Unsupported file type: {ext}')
     return '\n'.join(texts)
+
+
+def primary_identifier_in_header(raw_text: str, identifier: str,
+                                 all_identifiers: list[str]) -> bool:
+    """Only resolve multiple IDs when an explicitly labeled account in report
+    header identifies the qualifying rule uniquely. Never assume leftmost ID.
+    """
+    if not identifier or not contains_identifier(raw_text, identifier):
+        return False
+    header_lines = [line.strip() for line in raw_text.splitlines() if line.strip()][:14]
+    labeled = [line for line in header_lines if re.search(
+        r'(?i)\b(?:primary\s+)?(?:account\s*(?:no\.?|number|#)|account:|acct\s*(?:no\.?|#|:))', line)]
+    if not labeled:
+        return False
+    present = {compact(value) for value in all_identifiers
+               if any(contains_identifier(line, value) for line in labeled)}
+    return present == {compact(identifier)}
 
 
 def contains_phrase(haystack_norm: str, needle: str) -> bool:
@@ -303,15 +411,15 @@ def assess_rule(rule: Rule, extension: str, raw_text: str,
     other attribute matches. Other configured attributes are corroborating,
     not individually mandatory. We do not fuzzy-match account identifiers.
     """
-    ft = parse_file_type(rule.file_type)
-    if ft and (ft != extension.lstrip('.') and not (ft == 'xlsx' and extension == '.xlsm')):
+    if not file_type_compatible(rule.file_type, extension):
         return None
     normalized = normalize(raw_text)
     matched, missing = [], []
     # Do not count the same literal phrase twice under different Brain columns.
     seen = {compact(rule.identifier)} if rule.identifier else set()
-    for field, value in (('document_type', rule.document_type),
-                         ('name_on_document', rule.name_on_document),
+    # Document Type is a classification OUTPUT, not text evidence required
+    # to appear verbatim in statements or transaction reports.
+    for field, value in (('name_on_document', rule.name_on_document),
                          ('provider', rule.provider), ('client', rule.client)):
         if not value:
             continue
@@ -401,7 +509,7 @@ def destination(rule: Rule, original: Path, dest_root: Path, allow_absolute: boo
     else:
         base = (dest_root / folder).resolve()
     if not inside(base, dest_root):
-        raise ValueError('Pathway outside approved destination root')
+        raise ValueError(f'PathTbl Pathway is outside approved destination root. Pathway: {base}; approved root: {dest_root}. Update Settings > Approved client storage base, not the month folder.')
     if period is None:
         raise ReviewNeeded('Statement/reporting date not verified')
     year_name = year_folder(period, fiscal_start_month)
@@ -416,7 +524,7 @@ def destination(rule: Rule, original: Path, dest_root: Path, allow_absolute: boo
     else:
         raise ReviewNeeded('Path Sequence is unrecognized; choose a supported sequence in PathTbl')
     if not inside(target_folder, dest_root):
-        raise ValueError('Computed target outside approved destination root')
+        raise ValueError(f'Computed destination outside approved root: {target_folder} (root: {dest_root})')
     if not rule.rename_prefix.strip():
         raise ReviewNeeded('Rename field not configured in SorterTbl')
     prefix = safe_filename(rule.rename_prefix)
@@ -426,6 +534,24 @@ def destination(rule: Rule, original: Path, dest_root: Path, allow_absolute: boo
         raise ReviewNeeded('Rename prefix too long or not usable')
     new_name = safe_filename(prefix + date_suffix) + original.suffix.lower()
     return target_folder / new_name, base, year_name, month_name
+
+
+def ensure_separate_destination(target: Path, base: Path, source: Path,
+                                brain: Path, reports: Path) -> None:
+    # The broad approved storage root may contain the Stomach and Brain, but
+    # no PathTbl destination may contain or overlap any operating folder.
+    brain_folder = brain.parent
+    for label, restricted in (('Stomach', source), ('Reports', reports)):
+        if inside(base, restricted) or inside(restricted, base):
+            raise ValueError(f'PathTbl destination overlaps {label} folder; choose a client-specific Pathway')
+        if inside(target, restricted):
+            raise ValueError(f'Proposed destination is inside {label} folder')
+    # Brain may be in the same OneDrive parent as all client folders, but do
+    # not route into the Brain folder itself or use its parent as the pathway.
+    if base.resolve() == brain_folder.resolve() or inside(brain_folder, base):
+        raise ValueError('PathTbl destination points at or contains the Brain folder; choose a client-specific Pathway')
+    if target.resolve() == brain.resolve():
+        raise ValueError('PathTbl destination would overwrite the Brain workbook')
 
 
 def _check_folder_component(value: str, label: str) -> None:
@@ -465,12 +591,14 @@ def preview(settings: dict) -> Plan:
     reports = resolve_path(APP_ROOT, settings['reports_folder'])
     if not source.is_dir():
         raise ValueError(f'Stomach folder does not exist: {source}')
-    if source == dest_root or inside(source, dest_root) or inside(dest_root, source):
-        raise ValueError('Stomach and destination root must be separate, non-nested folders.')
-    if inside(brain, source) or inside(brain, dest_root):
-        raise ValueError('Brain workbook cannot be inside Stomach or destination tree.')
-    if inside(reports, source):
-        raise ValueError('Reports cannot be written inside the Stomach.')
+    if not dest_root.is_dir():
+        raise ValueError(f'Approved destination root does not exist: {dest_root}')
+    # The approved storage base can be a broad OneDrive/SharePoint sync root.
+    # Brain and Stomach may live under it, but must never be actual destinations.
+    if inside(brain, source) or inside(reports, source) or inside(source, reports):
+        raise ValueError('Brain, Stomach and reports must occupy separate folders.')
+    if inside(source, reports) or source == reports:
+        raise ValueError('Stomach and Reports folders must be separate.')
     aliases = {normalize(k): v for k, v in settings.get('document_type_aliases', {}).items()}
     items: list[Item] = []
     for path in sorted(source.iterdir(), key=lambda p: p.name.casefold()):
@@ -481,11 +609,11 @@ def preview(settings: dict) -> Plan:
             st = path.stat()
             item.size, item.mtime_ns = st.st_size, st.st_mtime_ns
             if path.suffix.lower() not in SUPPORTED_TYPES:
-                item.reason = 'Unsupported file type (not PDF/XLSX/XLSM/CSV/TXT)'
+                item.reason = 'Unsupported file type (PDF/XLS/XLSX/XLSM/CSV/TXT only)'
             else:
-                raw = extract_document(path)
+                raw = extract_document(path, enable_ocr=bool(settings.get('enable_ocr', False)))
                 if len(normalize(raw)) < 10:
-                    item.reason = 'Document has too little readable text (scanned PDF or blank file)'
+                    item.reason = 'Document has too little readable text. PDF may need local OCR or a readable export.'
                 else:
                     assessments = [a for r in rules if (a := assess_rule(r, path.suffix.lower(), raw, aliases))]
                     auto = [a for a in assessments if a.auto_eligible]
@@ -495,8 +623,10 @@ def preview(settings: dict) -> Plan:
                                          if a.identifier_matched}
                     chosen = None
                     is_auto = False
-                    if len(found_identifiers) > 1:
-                        item.reason = 'Multiple different Brain account/employee identifiers found; manual investigation required'
+                    if len(found_identifiers) > 1 and not (
+                        len(auto) == 1 and primary_identifier_in_header(raw, auto[0].rule.identifier,
+                                                                         [a.rule.identifier for a in assessments if a.identifier_matched])):
+                        item.reason = 'Multiple different Brain account/employee identifiers found; verify primary account in report header'
                     elif len(auto) > 1:
                         item.reason = ('Ambiguous: multiple qualifying Brain rules: '
                                        + ', '.join(a.rule.rule_row for a in auto))
@@ -524,10 +654,10 @@ def preview(settings: dict) -> Plan:
                                       if not chosen.identifier_matched else
                                       'Identifier found, but no independent second matching field')
                         try:
-                            period = extract_period(raw, rule.date_label)
+                            from sorter_periods import extract_document_period
+                            period = extract_document_period(raw, rule.document_type, rule.date_label)
                             item.document_period, item.period_evidence = period.iso, period.evidence
-                            item.document_date = (f'{period.year:04d}-{period.month:02d}-{period.day:02d}'
-                                                  if period.day is not None else '')
+                            item.document_date = period.actual_date_iso
                             route = route_map.get((route_norm(rule.client), route_norm(rule.document_type)))
                             if route is None:
                                 raise ReviewNeeded('No PathTbl entry for client/document type; correct PathTbl')
@@ -539,6 +669,7 @@ def preview(settings: dict) -> Plan:
                                 period, month_num, settings.get('default_month_style', '##-MMM'),
                                 route.document_type if route.path_sequence == 'year/subfolder/month' else '',
                                 route.path_sequence)
+                            ensure_separate_destination(target, base, source, brain, reports)
                             item.year_folder, item.month_folder = year_name, month_name
                             item.folder_base, item.fiscal_month_number = str(base), month_num
                             item.post_month_folder = (route.document_type if route.path_sequence == 'year/subfolder/month' else '')
@@ -556,6 +687,8 @@ def preview(settings: dict) -> Plan:
                         except ReviewNeeded as issue:
                             item.reason = ('' if is_auto else why_review + '; ') + str(issue)
             item.sha256 = file_hash(path)
+        except ReviewNeeded as e:
+            item.status, item.reason = 'REVIEW', str(e)
         except Exception as e:
             item.status, item.reason = 'ERROR', f'{type(e).__name__}: {e}'
         items.append(item)
@@ -622,6 +755,7 @@ def propose_correction(plan: Plan, item: Item, client: str, document_type: str,
                                        fiscal, plan.month_style,
                                        route.document_type if route.path_sequence == 'year/subfolder/month' else '',
                                        route.path_sequence)
+    ensure_separate_destination(target, base, Path(plan.source), Path(plan.brain_path), Path(plan.reports_folder))
     if target.exists():
         raise ValueError('Corrected destination file already exists; cannot overwrite it')
     # Disallow two proposed targets in the same batch even if other file is REVIEW.
@@ -724,6 +858,8 @@ def execute(plan: Plan) -> tuple[Path, Path, dict]:
                 try:
                     if not inside(src, Path(plan.source)) or not inside(dst, Path(plan.destination_root)):
                         raise ValueError('Source/destination outside authorized folders')
+                    ensure_separate_destination(dst, Path(item.folder_base), Path(plan.source),
+                                                Path(plan.brain_path), report_folder)
                     if not src.is_file():
                         raise ValueError('Original source file disappeared')
                     st = src.stat()
