@@ -1,6 +1,7 @@
 """Offline reporting-period extraction and year/month folder conventions.
 
-Conservative by design: a missing/ambiguous accounting period must be reviewed.
+Conservative by design: a missing/ambiguous accounting period must be reviewed,
+unless the Trust Mode caller supplies a separately approved inference policy.
 A fiscal year is labelled by its start and end years (e.g. Apr 2025 -> 2025-2026
 when fiscal_start_month is 4). All dates here are document-content dates, NEVER
 filesystem creation/modification dates or file names.
@@ -361,17 +362,25 @@ def extract_labeled_date(raw_text: str, labels: tuple[str,...], description: str
     pattern=re.compile(r'(?i)\b(?:'+ '|'.join(labels) +r')\b\s*[:#-]?')
     found=[]
     for i,line in enumerate(lines):
-        if NEGATIVE_DATE_CONTEXT.search(line):
-            continue
         m=pattern.search(line)
         if not m:
             continue
+        # Some data sources put Billing Date and Due Date in ONE cell.
+        # A negative label after the positive one must not disqualify it.
+        if NEGATIVE_DATE_CONTEXT.search(line[:m.start()]):
+            continue
         fragment=line[m.end():]
-        if not _dates(fragment) and i+1<len(lines) and not NEGATIVE_DATE_CONTEXT.search(lines[i+1]):
-            fragment=lines[i+1]
-        dates=[d for d,_,_,full in _dates(fragment) if full]
-        if len(dates)==1:
-            found.append((dates[0],line[:140]))
+        # One spreadsheet cell can contain many labeled dates (e.g. Pay Date,
+        # P/E Date, Run Date). Only the date immediately following THIS label
+        # belongs to it; do not count other labels as ambiguity.
+        immediate = _dates(fragment)
+        if immediate and immediate[0][1] <= 8 and immediate[0][3]:
+            found.append((immediate[0][0],line[:140]))
+            continue
+        if not immediate and i+1<len(lines) and not NEGATIVE_DATE_CONTEXT.search(lines[i+1]):
+            following=_dates(lines[i+1])
+            if following and following[0][1] <= 8 and following[0][3]:
+                found.append((following[0][0],line[:140]))
     if len({v for v,_ in found})>1:
         raise ReviewNeeded('Conflicting '+description.lower()+' dates; review required')
     if not found:
@@ -381,11 +390,21 @@ def extract_labeled_date(raw_text: str, labels: tuple[str,...], description: str
 
 
 def extract_invoice_period(raw_text: str) -> PeriodChoice:
-    return extract_labeled_date(raw_text,(r'invoice\s+date',r'date\s+of\s+invoice'), 'Invoice')
+    try:
+        return extract_labeled_date(raw_text,(r'invoice\s+date',r'date\s+of\s+invoice'), 'Invoice')
+    except ReviewNeeded as error:
+        if 'Conflicting' in str(error):
+            raise
+    return extract_labeled_date(raw_text,(r'billing\s+date',r'bill\s+date'), 'Billing')
 
 
 def extract_payroll_allocation_period(raw_text: str) -> PeriodChoice:
-    return extract_labeled_date(raw_text,(r'pay\s+date',r'check\s+date',r'payment\s+date'),'Payroll pay')
+    try:
+        return extract_labeled_date(raw_text,(r'pay\s+date',r'check\s+date',r'payment\s+date'),'Payroll pay')
+    except ReviewNeeded as error:
+        if 'Conflicting' in str(error):
+            raise
+    return extract_labeled_date(raw_text,(r'p\s*/\s*e\s+date',r'period\s+end(?:ing)?\s+date'),'Payroll period ending')
 
 
 def extract_bank_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
@@ -395,15 +414,18 @@ def extract_bank_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
     """
     try:
         return extract_period(raw_text,custom_label)
-    except ReviewNeeded as original:
-        if custom_label or 'No unambiguous' not in str(original):
+    except ReviewNeeded as error:
+        # Python clears 'except as error' after the handler exits. Preserve
+        # the message as ordinary data before trying the next reader.
+        original_message = str(error)
+        if custom_label or 'No unambiguous' not in original_message:
             raise
     try:
         return extract_labeled_date(raw_text,
             (r'statement\s+date',r'statement\s+closing\s+date',r'closing\s+date',
              r'as\s+of\s+date'), 'Statement closing')
     except ReviewNeeded:
-        raise original
+        raise ReviewNeeded(original_message) from None
 
 def extract_document_period(raw_text: str, document_type: str,
                             custom_label: str = '') -> PeriodChoice:
@@ -428,3 +450,42 @@ def extract_document_period(raw_text: str, document_type: str,
     if 'bank statement' in category or 'brokerage statement' in category:
         return extract_bank_period(raw_text,custom_label)
     return extract_period(raw_text, custom_label)
+
+
+TRUST_INFERRED_PREFIX = 'TRUST_MODE_INFERRED_PREVIOUS_MONTH'
+
+
+def safe_previous_month_inference(raw_text: str, today: date) -> PeriodChoice:
+    """For explicitly approved Trust rules ONLY. Never infer an exact date.
+
+    A missing-date failure may contain due dates, historic interest ranges,
+    etc. Reject any recognizable primary statement/period date contradicting
+    the previous month. Caller must separately validate the Rule approval.
+    """
+    month_end = today.replace(day=1) - timedelta(days=1)
+    target = (month_end.year, month_end.month)
+    lines = [re.sub(r'\s+', ' ', line).strip() for line in raw_text.splitlines() if line.strip()]
+    important = re.compile(
+        r'(?i)\b(?:statement\s+(?:date|period|ending|closing)|'
+        r'reporting\s+period|period\s+(?:ending|end|covered)|'
+        r'closing\s+date|opening\s*[/&-]\s*closing\s+date|'
+        r'as\s+of\s+date|billing\s+period)\b')
+    for i, line in enumerate(lines):
+        if NEGATIVE_DATE_CONTEXT.search(line):
+            continue
+        match = important.search(line)
+        if not match:
+            continue
+        tail = line[match.end():]
+        found = [v[0] for v in _dates(tail) if v[3]]
+        if not found and i+1 < len(lines) and not NEGATIVE_DATE_CONTEXT.search(lines[i+1]):
+            found = [v[0] for v in _dates(lines[i+1]) if v[3]]
+        # An explicit range can begin in the preceding month. Only its end
+        # establishes a contradiction, not the opening day.
+        pair = explicit_date_range(tail)
+        if pair:
+            found = [pair[1]]
+        if found and any((d.year, d.month) != target for d in found):
+            raise ReviewNeeded('Conflicting primary statement date: previous-month Trust inference blocked')
+    return PeriodChoice(target[0], target[1],
+                        f'{TRUST_INFERRED_PREFIX}: {target[0]:04d}-{target[1]:02d}; exact date unknown')

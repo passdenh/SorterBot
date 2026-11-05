@@ -35,7 +35,7 @@ def load_config(argv):
 def run_trust_mode(config):
     """Run ONLY matching READY files; write standard sorted/unsorted history reports."""
     from sorter_core import resolve_path
-    plan = preview(config)
+    plan = preview(config, trust_mode=True)
     report_path, history_path, counts = execute(plan)
     # Output is limited to summary counts and paths. No extracted document text.
     result = {

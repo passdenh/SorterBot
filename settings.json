@@ -16,5 +16,7 @@
       "payroll report"
     ]
   },
-  "enable_ocr": false
+  "enable_ocr": false,
+  "trust_previous_month_approved_rule_ids": [],
+  "payroll_numbered_suffixes_enabled": true
 }

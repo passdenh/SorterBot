@@ -1,4 +1,4 @@
-"""Sorter Bot v1.1: desktop GUI, editable routing brain and reviewed corrections."""
+"""Sorter Bot v1.2: desktop GUI, editable routing brain and reviewed corrections."""
 import json
 import os
 import subprocess
@@ -35,6 +35,7 @@ class SorterApp(tk.Tk):
         self.minsize(940, 600)
         self.data = (json.loads(SETTINGS.read_text(encoding='utf-8'))
                      if SETTINGS.exists() else load_settings())
+        self.approved_trust_rule_ids = set(self.data.get('trust_previous_month_approved_rule_ids', []))
         self.demo_mode = SETTINGS.name == 'settings_demo.json' 
         self.plan = None
         self.vars = {}
@@ -378,17 +379,81 @@ class SorterApp(tk.Tk):
                         variable=self.enable_ocr).pack(anchor='w', pady=(0, 10))
         self.default_trust = tk.BooleanVar(value=bool(self.data.get('default_trust_mode', False)))
         ttk.Checkbutton(self.settings_tab, text='Default Trust Mode for Power Automate launches',
-                        variable=self.default_trust).pack(anchor='w', pady=(0, 12))
+                        variable=self.default_trust).pack(anchor='w', pady=(0, 8))
+        trust_frame=ttk.LabelFrame(self.settings_tab,text='Trust Mode safety policies',padding=10)
+        trust_frame.pack(fill='x',pady=(0,12))
+        ttk.Label(trust_frame,
+                  text='Missing statement date: previous-month filing is allowed ONLY in unattended Trust Mode '
+                       'for explicitly approved Brain rules. Filename and audit report say INFERRED; '
+                       'ordinary Preview Sort holds the document for review.',
+                  wraplength=850).pack(anchor='w',pady=(0,7))
+        ttk.Button(trust_frame,text='Manage approved statement rules...',
+                   command=self.manage_trust_rules).pack(anchor='w',pady=(0,9))
+        self.payroll_suffixes = tk.BooleanVar(value=bool(self.data.get('payroll_numbered_suffixes_enabled', True)))
+        ttk.Checkbutton(trust_frame,
+                        text='Give distinct payroll reports numbered filenames when dates/prefixes collide',
+                        variable=self.payroll_suffixes).pack(anchor='w')
         ttk.Label(self.settings_tab,
-                  text='When checked, Power Automate starts a fully unattended sort. Only READY documents '
-                       'are moved. Ambiguous, unreadable, missing-date and duplicate documents remain in Stomach '
-                       'and appear in the reports. Normal manual app launch always opens the review interface.',
-                  wraplength=850).pack(anchor='w', pady=(0, 18))
+                  text='Trust Mode moves only confidently identified READY documents. Unapproved missing-date '
+                       'statements, conflicting dates and identical duplicates stay in Stomach. '
+                       'Test with supervision before enabling unattended sorting.',
+                  wraplength=850).pack(anchor='w',pady=(0,14))
         ttk.Button(self.settings_tab, text='Save Settings', command=self.save).pack(anchor='w')
         ttk.Label(self.settings_tab,
                   text='Trust Mode runs real file moves, not a dry run. Test with fictional documents first. '
                        'Company-controlled folders and permissions still apply.',
                   wraplength=850, foreground='#555555').pack(anchor='w', pady=(18, 0))
+
+    def manage_trust_rules(self):
+        """Explicitly approve individual Brain statement rules for inference.
+
+        The stored fingerprint is tied to material rule fields, not Excel row
+        position, so changing an identifier invalidates earlier approval.
+        """
+        try:
+            from sorter_core import read_rules, trust_rule_fingerprint, is_statement_type
+            brain=self.brain_path()
+            rules,_=read_rules(brain)
+            candidates=[r for r in rules if is_statement_type(r.document_type) and r.identifier.strip()]
+            if not candidates:
+                messagebox.showinfo('No eligible rules',
+                    'No statement rules with configured identifiers were found in SorterTbl.')
+                return
+        except Exception as exc:
+            messagebox.showerror('Brain not available',str(exc))
+            return
+        dialog=tk.Toplevel(self)
+        dialog.title('Approved Trust Mode previous-month rules')
+        dialog.geometry('980x540')
+        dialog.transient(self)
+        dialog.grab_set()
+        pane=ttk.Frame(dialog,padding=14)
+        pane.pack(fill='both',expand=True)
+        ttk.Label(pane,text='Select the exact statement rules allowed to file to the PREVIOUS month '
+                            'only when the date is missing. Other missing-date documents remain in Stomach.',
+                  wraplength=920).pack(anchor='w',pady=(0,8))
+        pane_list=ttk.Frame(pane);pane_list.pack(fill='both',expand=True)
+        box=tk.Listbox(pane_list,selectmode='multiple',height=17,
+                       exportselection=False,font=('Consolas',10))
+        bar=ttk.Scrollbar(pane_list,orient='vertical',command=box.yview)
+        box.configure(yscrollcommand=bar.set)
+        box.pack(side='left',fill='both',expand=True)
+        bar.pack(side='right',fill='y')
+        for i,r in enumerate(candidates):
+            identifier=(r.identifier[:35]+'...' if len(r.identifier)>35 else r.identifier)
+            box.insert('end',f'{r.rule_row:18} | {r.client[:29]:29} | {r.document_type[:22]:22} | {identifier}')
+            if trust_rule_fingerprint(r) in self.approved_trust_rule_ids:
+                box.selection_set(i)
+        status=ttk.Label(pane,text='Approval applies only in Trust Mode, and only if the exact Brain rule is unchanged.')
+        status.pack(anchor='w',pady=(9,3))
+        buttons=ttk.Frame(pane);buttons.pack(fill='x',pady=(6,0))
+        def save_selection():
+            self.approved_trust_rule_ids={trust_rule_fingerprint(candidates[i]) for i in box.curselection()}
+            self.save()  # persist alongside the other settings
+            dialog.destroy()
+        ttk.Button(buttons,text='Save approved rules',command=save_selection).pack(side='right')
+        ttk.Button(buttons,text='Cancel',command=dialog.destroy).pack(side='right',padx=(0,8))
+        dialog.protocol('WM_DELETE_WINDOW',dialog.destroy)
 
     def advanced_settings(self):
         """IT-managed security boundary; routing rules never override this location."""
@@ -478,6 +543,8 @@ class SorterApp(tk.Tk):
         d['allow_absolute_paths'] = True  # Only within IT-approved storage base.
         d['default_month_style'] = self.month_style.get()
         d['default_trust_mode'] = bool(self.default_trust.get())
+        d['trust_previous_month_approved_rule_ids'] = sorted(self.approved_trust_rule_ids)
+        d['payroll_numbered_suffixes_enabled'] = bool(self.payroll_suffixes.get())
         d['destination_root'] = self.approved_root.get().strip()
         d['enable_ocr'] = bool(self.enable_ocr.get())
         return d
@@ -570,8 +637,8 @@ class SorterApp(tk.Tk):
         bar.pack(side='bottom', fill='x', pady=(12, 0))
         ttk.Button(bar, text='Close', command=dialog.destroy).pack(side='right', padx=(8, 0))
         if item.status in ('REVIEW', 'READY'):
-            ttk.Button(bar, text='Inspect Date Clues...', command=lambda: self.inspect_date_clues(item)).pack(side='left', padx=(0, 7))
-            ttk.Button(bar, text='Inspect Identification...', command=lambda: self.inspect_identification(item)).pack(side='left', padx=(0, 7))
+            ttk.Button(bar, text='Inspect Date Clues...', command=lambda: self.inspect_date_clues(item, dialog)).pack(side='left', padx=(0, 7))
+            ttk.Button(bar, text='Inspect Identification...', command=lambda: self.inspect_identification(item, dialog)).pack(side='left', padx=(0, 7))
             def show_correction():
                 dialog.destroy()
                 self.correct_selected()  # waits for the correction window to close
@@ -613,28 +680,68 @@ class SorterApp(tk.Tk):
                        state='normal' if item.target_path and (item.document_period or item.path_sequence == 'none') and item.rule_row else 'disabled',
                        command=lambda: decide(True)).pack(side='right', padx=6)
 
-    def inspect_date_clues(self, item):
+    @staticmethod
+    def _prepare_inspection_grab(dialog, owner=None):
+        """Nested modal inspectors must own the grab and return it on close."""
+        if owner is not None:
+            dialog.transient(owner)
+        dialog.grab_set()
+        dialog.focus_set()
+        def finish():
+            try:
+                dialog.grab_release()
+            except tk.TclError:
+                pass
+            dialog.destroy()
+            if owner is not None and owner.winfo_exists():
+                owner.grab_set()
+                owner.focus_force()
+        dialog._close_inspection=finish
+        dialog.protocol('WM_DELETE_WINDOW', finish)
+
+    def inspect_date_clues(self, item, owner=None):
         """Show short extracted date contexts locally; never write text to reports."""
         try:
             from sorter_core import extract_document
             from sorter_periods import date_diagnostics
             raw = extract_document(Path(item.source_path), enable_ocr=bool(self.enable_ocr.get()))
             clues = date_diagnostics(raw, item.document_type)
-            dialog = tk.Toplevel(self)
+            dialog = tk.Toplevel(owner or self)
             dialog.title('Local date diagnostics — ' + item.source_filename)
             dialog.geometry('940x560')
+            self._prepare_inspection_grab(dialog, owner)
             pane = ttk.Frame(dialog, padding=12)
             pane.pack(fill='both', expand=True)
             ttk.Label(pane, text='Read-only local date clues. No document text is uploaded or saved.').pack(anchor='w', pady=(0, 8))
             editor = tk.Text(pane, wrap='word', font=('Consolas', 10))
             editor.pack(fill='both', expand=True)
-            editor.insert('1.0', '\n'.join(clues) if clues else 'No date patterns extracted.')
+            date_text='\n'.join(clues) if clues else 'No date patterns extracted.'
+            editor.insert('1.0', date_text)
             editor.configure(state='disabled')
-            ttk.Button(pane, text='Close', command=dialog.destroy).pack(anchor='e', pady=8)
+            buttons=ttk.Frame(pane);buttons.pack(fill='x',pady=8)
+            showing_raw=tk.BooleanVar(value=False)
+            def toggle_text():
+                showing_raw.set(not showing_raw.get())
+                editor.configure(state='normal')
+                editor.delete('1.0','end')
+                if showing_raw.get():
+                    # Local-only debugging. Never save employee/client text.
+                    lines=raw.splitlines()
+                    editor.insert('1.0','\n'.join(f'Line {i+1}: {t}' for i,t in enumerate(lines[:350])))
+                    if len(lines)>350:
+                        editor.insert('end',f'\n... {len(lines)-350} more lines omitted')
+                    toggle_button.configure(text='Show Date Clues')
+                else:
+                    editor.insert('1.0',date_text)
+                    toggle_button.configure(text='Show Extracted Text')
+                editor.configure(state='disabled')
+            toggle_button=ttk.Button(buttons,text='Show Extracted Text',command=toggle_text)
+            toggle_button.pack(side='left')
+            ttk.Button(buttons, text='Close', command=dialog._close_inspection).pack(side='right')
         except Exception as exc:
             messagebox.showerror('Date diagnostics unavailable', str(exc))
 
-    def inspect_identification(self, item):
+    def inspect_identification(self, item, owner=None):
         """Read-only on-device evidence behind competing Brain rule assessments."""
         try:
             from sorter_core import extract_document, read_rules, assess_rule, normalize
@@ -655,14 +762,15 @@ class SorterApp(tk.Tk):
                                   f'  Eligible for automatic identification: {"yes" if a.auto_eligible else "no"}', ''])
                 if len(assessments)>35:
                     lines.append(f'{len(assessments)-35} more candidate rules omitted')
-            dialog=tk.Toplevel(self)
+            dialog=tk.Toplevel(owner or self)
             dialog.title('Local identification diagnostics — '+item.source_filename)
             dialog.geometry('940x560')
+            self._prepare_inspection_grab(dialog, owner)
             pane=ttk.Frame(dialog,padding=12);pane.pack(fill='both',expand=True)
             ttk.Label(pane,text='Read-only evidence. Does not change Brain or move files.').pack(anchor='w',pady=(0,8))
             editor=tk.Text(pane,wrap='word',font=('Consolas',10));editor.pack(fill='both',expand=True)
             editor.insert('1.0','\n'.join(lines));editor.configure(state='disabled')
-            ttk.Button(pane,text='Close',command=dialog.destroy).pack(anchor='e',pady=8)
+            ttk.Button(pane,text='Close',command=dialog._close_inspection).pack(anchor='e',pady=8)
         except Exception as exc:
             messagebox.showerror('Identification diagnostics unavailable',str(exc))
 

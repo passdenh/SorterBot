@@ -1,4 +1,4 @@
-"""Sorter Bot v1.1 — conservative, offline-first sorting engine.
+"""Sorter Bot v1.2 — conservative, offline-first sorting engine.
 
 All client documents remain on the computer running this code. No network calls.
 """
@@ -14,11 +14,11 @@ import shutil
 import sys
 import unicodedata
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, date
 from pathlib import Path
 from typing import Optional
 
-from sorter_periods import ReviewNeeded, PeriodChoice, extract_period, fiscal_start, year_folder, select_month_folder, reconciliation_heading_present
+from sorter_periods import ReviewNeeded, PeriodChoice, extract_period, fiscal_start, year_folder, select_month_folder, reconciliation_heading_present, safe_previous_month_inference, TRUST_INFERRED_PREFIX
 from sorter_routes import Route, read_routes, choose_route, norm as route_norm
 from sorter_tables import rows_from_workbook, locate
 
@@ -92,6 +92,7 @@ class Item:
     original_period: str = ''
     original_target_path: str = ''
     sha256: str = ''
+    auto_identified: bool = False  # internal: only strong matches qualify for automatic suffixes
     size: int = 0
     mtime_ns: int = 0
 
@@ -216,6 +217,37 @@ def client_fiscal_starts(rules: list[Rule]) -> dict[str, int]:
     return {}
 
 
+# Titles, client codes, and billing dates frequently occupy merged or
+# irregular rows above the transaction table. Inspect the beginning of EVERY
+# sheet independently before the capped deep scan; otherwise the first large
+# worksheet can starve the other sheet headers.
+SHEET_LABEL = re.compile(r'(?i)\b(?:company\s+(?:code|number|name)|'
+                         r'employer\s+(?:code|number|name)|invoice\s+date|'
+                         r'billing\s+date|pay\s+date|p\s*/\s*e\s+date|'
+                         r'period\s+(?:ending|end)|statement\s+date)\b')
+
+
+def _spreadsheet_header_context(sheet_title: str, rows: list[list[str]]) -> list[str]:
+    out = ['SHEET HEADER: ' + sheet_title]
+    for row_number, values in enumerate(rows, start=1):
+        active = [(i, str(v).strip()) for i, v in enumerate(values) if v is not None and str(v).strip()]
+        if not active:
+            continue
+        # Preserve cell boundaries (including the top left company code) as
+        # independent strings for identifier matching and date diagnostics.
+        out.append('  '.join(text for _, text in active))
+        for pos,(index,value) in enumerate(active):
+            if SHEET_LABEL.search(value):
+                if (pos + 1 < len(active) and active[pos+1][0] <= index + 2
+                        and not SHEET_LABEL.search(active[pos+1][1])):
+                    out.append(value + ': ' + active[pos+1][1])
+                elif row_number < len(rows):
+                    next_row = rows[row_number]
+                    if index < len(next_row) and str(next_row[index]).strip():
+                        out.append(value + ': ' + str(next_row[index]).strip())
+    return out
+
+
 def extract_document(path: Path, max_pdf_pages: int = 12,
                      max_sheet_cells: int = 6000, enable_ocr: bool = False) -> str:
     """Local-only staged extraction; focus first page and avoid slow full-workbook scans.
@@ -317,6 +349,13 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
     if ext in ('.xlsx', '.xlsm'):
         wb = load_workbook(path, read_only=True, data_only=True)
         try:
+            for ws in wb.worksheets:
+                top_rows = []
+                for row in ws.iter_rows(min_row=1,max_row=min(80,ws.max_row),max_col=min(70,ws.max_column),values_only=True):
+                    top_rows.append([v.isoformat() if hasattr(v, 'isoformat') else
+                                     (str(int(v)) if isinstance(v,float) and v.is_integer() else
+                                      str(v) if v is not None else '') for v in row])
+                texts.extend(_spreadsheet_header_context(ws.title,top_rows))
             remaining = max_sheet_cells
             for ws in wb.worksheets:
                 texts.append(ws.title)
@@ -356,6 +395,32 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
             raise ReviewNeeded('Legacy XLS reader not installed (run pip install -r requirements.txt)') from exc
         book = xlrd.open_workbook(str(path), on_demand=True)
         try:
+            # Preflight the first 80 rows of each sheet before scanning body
+            # values. For .xls convert Excel date cells using the workbook epoch.
+            for ws in book.sheets():
+                top_rows=[]
+                for i in range(min(80,ws.nrows)):
+                    vals=[]
+                    for c in range(min(70,ws.ncols)):
+                        cell=ws.cell(i,c) if hasattr(ws,'cell') else None
+                        if cell is None:
+                            val=ws.cell_value(i,c)
+                            if isinstance(val,float) and val.is_integer():
+                                val=str(int(val))
+                            vals.append(str(val) if val is not None else '')
+                            continue
+                        if cell.ctype==getattr(xlrd,'XL_CELL_DATE',3):
+                            try:
+                                val=xlrd.xldate_as_datetime(cell.value,book.datemode).date().isoformat()
+                            except ValueError:
+                                val=str(cell.value)
+                        elif cell.ctype==getattr(xlrd,'XL_CELL_NUMBER',2) and cell.value==int(cell.value):
+                            val=str(int(cell.value))
+                        else:
+                            val=str(cell.value) if cell.value is not None else ''
+                        vals.append(val)
+                    top_rows.append(vals)
+                texts.extend(_spreadsheet_header_context(ws.name,top_rows))
             remaining = max_sheet_cells
             for ws in book.sheets():
                 texts.append(ws.name)
@@ -405,6 +470,49 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
     else:
         raise ReviewNeeded(f'Unsupported file type: {ext}')
     return '\n'.join(texts)
+
+
+def trust_rule_fingerprint(rule: Rule) -> str:
+    """Fingerprint an exact Brain rule, not its movable Excel row number.
+
+    Any material change to these fields requires fresh explicit approval.
+    """
+    fields = (rule.client, rule.document_type, rule.file_type, rule.provider,
+              rule.name_on_document, rule.identifier, rule.additional_identifiers)
+    payload = json.dumps([normalize(value) for value in fields], ensure_ascii=True)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def is_statement_type(document_type: str) -> bool:
+    key = normalize(document_type)
+    return 'statement' in key and 'reconcil' not in key
+
+
+def approved_trust_inference(rule: Rule, settings: dict, trust_mode: bool) -> bool:
+    approvals = settings.get('trust_previous_month_approved_rule_ids', [])
+    return (trust_mode and is_statement_type(rule.document_type) and
+            isinstance(approvals, list) and trust_rule_fingerprint(rule) in approvals)
+
+
+def choose_strongest_auto(candidates: list[RuleAssessment]) -> RuleAssessment | None:
+    """Strict evidence superset wins only within one client/doc type.
+
+    A missing name on one otherwise identical rule must not block the
+    uniquely more specific rule; conflicting identities remain REVIEW.
+    """
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    keys = {(normalize(a.rule.client), normalize(a.rule.document_type)) for a in candidates}
+    if len(keys) != 1:
+        return None
+    winners = []
+    for a in candidates:
+        attrs = set(a.matched)
+        if all(a is other or attrs > set(other.matched) for other in candidates):
+            winners.append(a)
+    return winners[0] if len(winners) == 1 else None
 
 
 def primary_identifier_in_header(raw_text: str, identifier: str,
@@ -591,6 +699,62 @@ def safe_filename(name: str) -> str:
     return name[:190].rstrip(' .')
 
 
+def _number_payroll_collisions(group: list[Item], all_items: list[Item]) -> None:
+    """Resolve distinct payroll artifacts only; hold identical duplicates.
+
+    Name allocation is based on immutable source hashes, not file listing order.
+    We also hash existing name variants to avoid refiling the same download.
+    No preexisting destination is overwritten, including under parallel runs.
+    """
+    if not group:
+        return
+    base = Path(group[0].target_path)
+    siblings = sorted([it for it in all_items if it not in group and it.target_path],
+                      key=lambda it: it.source_filename.casefold())
+    reserved = {os.path.normcase(it.target_path).casefold() for it in siblings}
+    existing = {p for p in base.parent.glob(base.stem + '*' + base.suffix) if p.is_file()} if base.parent.is_dir() else set()
+    candidate_existing = [p for p in existing if p == base or
+                          re.fullmatch(re.escape(base.stem)+r' \(\d+\)'+re.escape(base.suffix),p.name,re.I)]
+    prior_hashes = set()
+    for other in candidate_existing:
+        try:
+            prior_hashes.add(file_hash(other))
+        except OSError:
+            pass
+    groups: dict[str,list[Item]] = {}
+    for it in group:
+        groups.setdefault(it.sha256,[]).append(it)
+    for digest, same_files in groups.items():
+        if len(same_files)>1 or digest in prior_hashes:
+            for it in same_files:
+                it.status='REVIEW'
+                it.reason='Identical payroll content detected in batch or destination; duplicate held'
+                it.target_path=''
+                it.target_filename=''
+    distinct=[it for it in group if it.target_path]
+    for it in sorted(distinct,key=lambda v:(v.sha256,v.source_filename.casefold())):
+        for number in range(1,10001):
+            named = base.with_name(f'{base.stem} ({number}){base.suffix}')
+            key=os.path.normcase(str(named)).casefold()
+            if named.exists() or key in reserved:
+                continue
+            reserved.add(key)
+            it.target_path=str(named)
+            it.target_filename=named.name
+            if it.auto_identified:
+                it.status='READY'
+                it.reason='Distinct payroll report; numbered destination avoids collision'
+            else:
+                it.status='REVIEW'
+                it.reason='Payroll filename numbered; manual identity confirmation still required'
+            break
+        else:
+            it.status='REVIEW'
+            it.reason='Too many payroll destination collisions; review required'
+            it.target_path=''
+            it.target_filename=''
+
+
 def inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -640,7 +804,12 @@ def destination(rule: Rule, original: Path, dest_root: Path, allow_absolute: boo
     if not rule.rename_prefix.strip():
         raise ReviewNeeded('Rename field not configured in SorterTbl')
     prefix = safe_filename(rule.rename_prefix)
-    date_suffix = '-' + period.naming_date
+    # Only the explicitly approved Trust policy may have a month but no
+    # document day. Its filename must plainly say INFERRED, not invent 10/31.
+    if period._document_date is None and period.evidence.startswith(TRUST_INFERRED_PREFIX):
+        date_suffix = f'-Period-{period.year:04d}-{period.month:02d}-INFERRED'
+    else:
+        date_suffix = '-' + period.naming_date
     prefix = prefix[:190 - len(date_suffix)].rstrip(' .-')
     if not prefix:
         raise ReviewNeeded('Rename prefix too long or not usable')
@@ -687,7 +856,7 @@ def resolve_path(base: Path, p: str) -> Path:
             else base / os.path.expandvars(p)).resolve()
 
 
-def preview(settings: dict) -> Plan:
+def preview(settings: dict, trust_mode: bool = False, today: date | None = None) -> Plan:
     brain = resolve_path(APP_ROOT, settings['brain_path'])
     rules, named_source = read_rules(brain, settings.get('rules_sheet', ''))
     fiscal_by_client = {}
@@ -754,13 +923,26 @@ def preview(settings: dict) -> Plan:
                             same_client_direct=(len(keys)==1 and len(auto)>0 and
                                 matched_clients=={next(iter(keys))[0]} and
                                 all(route_map.get(k) and route_map[k].path_sequence=='none' for k in keys))
+                            dominant=choose_strongest_auto(auto)
+                            # For normal routes, the more distinctive match
+                            # must specifically include the name-on-document.
+                            same_client_named=(dominant is not None and
+                                len({route_norm(a.rule.client) for a in assessments if a.identifier_matched})==1 and
+                                'name_on_document' in dominant.matched)
                             if same_client_direct:
-                                auto=[max(auto,key=lambda a:(len(a.matched),a.rule.rule_row))]
+                                dominant = dominant or max(auto,key=lambda a:(len(a.matched),a.rule.rule_row))
+                                auto=[dominant]
+                            elif same_client_named:
+                                auto=[dominant]
                             else:
                                 auto=[]
                                 item.reason='Multiple Brain identifiers found; verify primary account/client'
                     if len(auto)>1:
-                        item.reason='Ambiguous: multiple qualifying Brain rules: '+', '.join(a.rule.rule_row for a in auto)
+                        dominant=choose_strongest_auto(auto)
+                        if dominant:
+                            auto=[dominant]
+                        else:
+                            item.reason='Ambiguous: multiple qualifying Brain rules: '+', '.join(a.rule.rule_row for a in auto)
                     elif len(auto)==1:
                         chosen,is_auto=auto[0],True
                     elif not item.reason:
@@ -778,6 +960,7 @@ def preview(settings: dict) -> Plan:
                         rule = chosen.rule
                         item.client, item.document_type, item.rule_row = rule.client, rule.document_type, rule.rule_row
                         item.match_evidence = chosen.evidence
+                        item.auto_identified = is_auto
                         why_review = ('Identifier missing or not found in document; accountant verification required'
                                       if not chosen.identifier_matched else
                                       'Identifier found, but no independent second matching field')
@@ -792,7 +975,15 @@ def preview(settings: dict) -> Plan:
                                 item.period_evidence='Direct intake; date not required'
                             else:
                                 from sorter_periods import extract_document_period
-                                period=extract_document_period(raw,rule.document_type,rule.date_label)
+                                try:
+                                    period=extract_document_period(raw,rule.document_type,rule.date_label)
+                                except ReviewNeeded as date_issue:
+                                    msg=str(date_issue).lower()
+                                    missing_only = ('not found' in msg or 'no unambiguous' in msg or
+                                                    'needs one unambiguous' in msg)
+                                    if not (is_auto and missing_only and approved_trust_inference(rule,settings,trust_mode)):
+                                        raise
+                                    period=safe_previous_month_inference(raw, today or date.today())
                                 item.document_period,item.period_evidence=period.iso,period.evidence
                                 item.document_date=period.actual_date_iso
                             month_num = fiscal_start(route.fiscal_start_month)
@@ -835,10 +1026,22 @@ def preview(settings: dict) -> Plan:
             by_target.setdefault(key, []).append(it)
     for collision in by_target.values():
         if len(collision) > 1:
+            if (settings.get('payroll_numbered_suffixes_enabled', True) and
+                    all('payroll' in normalize(it.document_type) for it in collision) and
+                    all(it.target_path and it.sha256 for it in collision)):
+                _number_payroll_collisions(collision, items)
+                continue
             for it in collision:
                 it.status, it.reason = 'REVIEW', 'Two incoming files would have same proposed target; resolve conflict before approval'
                 it.target_path = ''  # no actionable suggestion with a collision
                 it.target_filename = ''
+    # Payroll files can also collide with a file already at the destination,
+    # even if only one incoming item targets it.
+    if settings.get('payroll_numbered_suffixes_enabled', True):
+        for it in items:
+            if (it.target_path and 'payroll' in normalize(it.document_type) and
+                    it.reason == 'Destination filename already exists; no overwrite'):
+                _number_payroll_collisions([it], items)
     return Plan(str(brain), file_hash(brain), str(source), str(dest_root), str(reports),
                 len(rules), items, routes, '', '', fiscal_by_client, True,
                 settings.get('default_month_style', '##-MMM'), rules)
