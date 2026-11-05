@@ -32,7 +32,7 @@ DATE_PATTERN = re.compile(
 # cannot automatically override an explicit reporting period.
 PERIOD_LABELS = [
     (4, re.compile(r'\b(?:statement\s+period|reporting\s+period|report\s+period|'
-                   r'pay\s+period(?:\s+ending|\s+end)?|period\s+(?:ending|end|covered)|'
+                   r'pay\s+period(?:\s+ending|\s+end)?|period\s+(?:ending|end|covered)|period\s+start\s*[-–/]?\s*end\s*date|'
                    r'for\s+the\s+month\s+of|month\s+ending|billing\s+period|'
                    r'statement\s+(?:ending|end)|closing\s+date|period\s+end\s+date)\b', re.I)),
     (3, re.compile(r'\b(?:period|report\s+month|statement\s+month|reporting\s+month|'
@@ -138,64 +138,47 @@ def _pick_from_line(fragment: str) -> tuple[date, bool] | None:
 
 
 def extract_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
-    """Extract a reporting period; deliberately refuse ambiguous/non-period dates.
-
-    A custom Date Label (optional Brain column) restricts matches to precisely
-    that label. This allows document-specific dates without a broad guess.
-    """
-    lines = [re.sub(r'\s+', ' ', x).strip() for x in raw_text.splitlines()]
-    lines = [line for line in lines if line]
-    if custom_label.strip():
-        pattern = re.compile(r'(?<!\w)' + re.escape(custom_label.strip()) + r'(?!\w)', re.I)
-        labels = [(5, pattern)]
-    else:
-        labels = PERIOD_LABELS
-    candidates: list[tuple[int, date, bool, str]] = []
-    for idx, line in enumerate(lines):
-        for priority, pattern in labels:
-            match = pattern.search(line)
-            if not match:
+    """Prefer labeled statement/payroll ranges; ignore interest/prior comparisons."""
+    lines=[re.sub(r'\s+', ' ', x).strip() for x in raw_text.splitlines() if x.strip()]
+    labels=[(6,re.compile(re.escape(custom_label), re.I))] if custom_label else PERIOD_LABELS
+    choices=[]
+    for i,line in enumerate(lines):
+        if NEGATIVE_DATE_CONTEXT.search(line):
+            continue
+        for priority,pat in labels:
+            m=pat.search(line)
+            if not m:
                 continue
-            # Keep only the value following the label, not unrelated leading dates.
-            fragment = line[match.end():].lstrip(' :–—-')
-            if not _dates(fragment) and idx + 1 < len(lines):
-                fragment = lines[idx + 1]  # common Excel: header and date in next cell
-            try:
-                chosen = _pick_from_line(fragment)
-            except ReviewNeeded:
-                raise
+            fragment=line[m.end():].lstrip(' :–—-')
+            if not _dates(fragment) and i+1<len(lines):
+                fragment=lines[i+1]
+            chosen=_pick_from_line(fragment)
             if chosen:
-                candidates.append((priority, chosen[0], chosen[1], f'{line[:140]}'))
+                choices.append((priority, chosen[0], chosen[1], line[:140]))
             break
-    if not candidates:
-        label = custom_label.strip() or 'statement/reporting period'
-        raise ReviewNeeded(f'No unambiguous {label} date found inside document')
-    highest = max(x[0] for x in candidates)
-    best = [x for x in candidates if x[0] == highest]
-    periods = {(x[1].year, x[1].month) for x in best}
-    if len(periods) != 1:
-        raise ReviewNeeded('Multiple conflicting reporting periods found; review required')
-    # A dated line for the *same* reporting month can supplement a month-only
-    # period label only if it is an explicit period-ending/statement-date label.
-    # Do not use Generated, Payment Due, File Modified or transaction dates.
-    dated = {(x[1].year, x[1].month, x[1].day) for x in best if x[2]}
-    if len(dated) > 1:
-        raise ReviewNeeded('Conflicting exact reporting dates found; review required')
-    _, value, explicit_day, snippet = best[0]
-    if dated:
-        y, m, day = next(iter(dated))
-        value, explicit_day = date(y, m, day), True
-    elif not custom_label.strip():
-        # Statement date may provide the closing day if a month-only period is
-        # present, but only when the labeled day falls in that reporting month.
-        alternatives = {(x[1].year, x[1].month, x[1].day) for x in candidates
-                        if x[0] == 2 and x[2] and (x[1].year, x[1].month) == (value.year, value.month)}
-        if len(alternatives) == 1:
-            y, m, day = next(iter(alternatives))
-            value, explicit_day = date(y, m, day), True
-        elif len(alternatives) > 1:
-            raise ReviewNeeded('Multiple different statement dates found; review exact date')
-    return PeriodChoice(value.year, value.month, snippet, value.day if explicit_day else None)
+    if not choices and not custom_label:
+        ranges=[(pair,i,line[:140]) for i,line in enumerate(lines)
+                if not NEGATIVE_DATE_CONTEXT.search(line)
+                if (pair:=explicit_date_range(line))]
+        unique={p for p,_,_ in ranges}
+        top=any(i<18 for _,i,_ in ranges)
+        context=bool(re.search(r'(?i)\b(?:statement|payroll\s+journal)\b', raw_text[:1600]))
+        if len(unique)==1 and (len(ranges)>=2 or top and context):
+            start,end=next(iter(unique))
+            return PeriodChoice(end.year,end.month,'CONSISTENT DATE RANGE: '+ranges[0][2],end.day)
+    if not choices:
+        raise ReviewNeeded('No unambiguous statement/reporting period date found inside document')
+    max_rank=max(v[0] for v in choices)
+    best=[v for v in choices if v[0]==max_rank]
+    if len({(v[1].year,v[1].month) for v in best})!=1:
+        raise ReviewNeeded('Conflicting primary reporting months')
+    exact={v[1] for v in best if v[2]}
+    if len(exact)>1:
+        raise ReviewNeeded('Conflicting primary statement/report dates')
+    _,dt,full,evidence=best[0]
+    if exact:
+        dt=next(iter(exact));full=True
+    return PeriodChoice(dt.year,dt.month,evidence,dt.day if full else None)
 
 
 def year_folder(period: PeriodChoice, start: int) -> str:
@@ -206,62 +189,58 @@ def year_folder(period: PeriodChoice, start: int) -> str:
 
 
 def _month_folder_info(name: str):
-    m = re.fullmatch(r'(0[1-9]|1[0-2])[-](\w+)', name)
-    if not m:
+    m = re.fullmatch(r'(0?[1-9]|1[0-2])[-_ ]+([A-Za-z]+)', name.strip())
+    if not m or MONTH_NAMES.get(m.group(2).lower()) != int(m.group(1)):
         return None
-    month = int(m.group(1))
-    part = m.group(2)
-    if part.casefold() not in MONTH_NAMES or MONTH_NAMES[part.casefold()] != month:
-        return None
-    typ = 'long' if len(part) > 3 else 'short'
-    case = 'upper' if part.isupper() else 'lower' if part.islower() else 'title'
-    return month, typ, case
-
-
-def _existing_styles(year_path: Path) -> tuple[set[tuple[str, str]], dict[int, list[str]]]:
-    styles = set()
-    by_month = {}
-    if year_path.is_dir():
-        for child in year_path.iterdir():
-            if not child.is_dir():
-                continue
-            details = _month_folder_info(child.name)
-            if details:
-                month, typ, casing = details
-                by_month.setdefault(month, []).append(child.name)
-                styles.add((typ, casing))
-    return styles, by_month
+    return int(m.group(1))
 
 
 def select_month_folder(base: Path, year_name: str, month: int, default_style: str = '##-MMM') -> str:
-    """Reuse exact existing month, else copy established casing/style.
-
-    For an uncreated year, look at other year folders for the same client/path.
-    Mixed conventions are REVIEW rather than arbitrarily choosing one.
-    """
-    if default_style not in {'##-MMM', '##-month'}:
+    """Ignore unrelated/misspelled folders; reuse a unique target month; otherwise use Settings."""
+    if default_style not in ('##-MMM', '##-month'):
         raise ValueError('Default month style must be ##-MMM or ##-month')
-    current = base / year_name
-    styles, found = _existing_styles(current)
-    matching = found.get(month, [])
-    if len(matching) > 1:
-        raise ReviewNeeded(f'Multiple month folders exist for {month:02d} under {year_name}: {matching}')
-    if matching:
-        return matching[0]
-    if not styles and base.is_dir():
-        # Copy the style from existing calendar/fiscal years for the same pathway.
-        for sibling in base.iterdir():
-            if not sibling.is_dir() or sibling.name == year_name:
-                continue
-            if re.fullmatch(r'(?:19|20)\d{2}(?:-(?:19|20)\d{2})?', sibling.name):
-                sibling_styles, _ = _existing_styles(sibling)
-                styles.update(sibling_styles)
-    if len(styles) > 1:
-        raise ReviewNeeded(f'Inconsistent month folder conventions in {base}; review required')
-    typ, casing = next(iter(styles)) if styles else ('short', 'title') if default_style == '##-MMM' else ('long', 'title')
-    val = calendar.month_abbr[month] if typ == 'short' else calendar.month_name[month]
-    val = val.upper() if casing == 'upper' else val.lower() if casing == 'lower' else val
-    return f'{month:02d}-{val}'
+    yearpath = base / year_name
+    matches = [folder.name for folder in yearpath.iterdir()
+               if folder.is_dir() and _month_folder_info(folder.name) == month] if yearpath.is_dir() else []
+    if len(matches) > 1:
+        raise ReviewNeeded(f'Multiple target-month folders for {month:02d}: {matches}')
+    if matches:
+        return matches[0]
+    label = calendar.month_abbr[month] if default_style == '##-MMM' else calendar.month_name[month]
+    return f'{month:02d}-{label}'
+
+
+NEGATIVE_DATE_CONTEXT = re.compile(r'(?i)\b(?:interest\s+(?:earned|accrued|period)|'
+                                   r'prior\s+period|previous\s+period|comparison|service\s+fee|'
+                                   r'payment\s+due|due\s+date|run\s+date)\b')
+
+
+def explicit_date_range(text: str):
+    dates = [(d, start, end, full) for d, start, end, full in _dates(text)]
+    if len(dates) != 2 or not all(x[3] for x in dates):
+        return None
+    middle = text[dates[0][2]:dates[1][1]]
+    if not re.fullmatch(r'\s*(?:to|through|thru|until|[-–—])\s*', middle, re.I):
+        return None
+    left, right = dates[0][0], dates[1][0]
+    if right < left or (right - left).days > 65:
+        return None
+    return left, right
+
+
+def date_diagnostics(text: str, document_type: str = '') -> list[str]:
+    """Show short date-bearing excerpts locally; do not write them to reports."""
+    lines=[]
+    for idx, raw in enumerate(text.splitlines()):
+        line=re.sub(r'\s+', ' ', raw).strip()
+        if _dates(line):
+            tag = ('comparison/other' if NEGATIVE_DATE_CONTEXT.search(line) else
+                   'date range' if explicit_date_range(line) else 'date candidate')
+            lines.append(f'Line {idx+1} [{tag}]: {line[:155]}')
+        if len(lines)>=45:
+            lines.append('(more dates omitted)')
+            break
+    return lines
 
 
 # Document-type specific date policies. Document Type is assigned by SorterTbl.
@@ -271,64 +250,55 @@ CREDIT_RANGE_LABEL = re.compile(r'(?i)\b(?:statement\s+period|billing\s+period|b
 
 
 def extract_letter_date(raw_text: str) -> PeriodChoice:
-    """A transfer letter has a dated event, rather than a statement period.
-
-    Only accept a full labeled date; generic dates elsewhere are not sufficient.
-    """
-    dates = set()
-    evidences = []
-    for line in raw_text.splitlines():
-        m = LETTER_DATE_LABEL.search(line)
-        if not m:
-            continue
-        values = [d for d, _, _, explicit in _dates(line[m.end():]) if explicit]
-        # One date per labeled line, never multiple contradictory dates.
-        if len({v.isoformat() for v in values}) > 1:
-            raise ReviewNeeded('Transfer letter contains conflicting dates on a labeled line')
-        if values:
-            dates.add(values[0])
-            evidences.append(line.strip()[:140])
-    if len(dates) != 1:
-        raise ReviewNeeded('Transfer letter needs one unambiguous labeled issue/letter date')
-    value = next(iter(dates))
-    return PeriodChoice(value.year, value.month, 'LETTER DATE: ' + evidences[0],
-                        value.day, date_for_filename=value)
+    lines=[re.sub(r'\s+', ' ', t).strip() for t in raw_text.splitlines() if t.strip()]
+    labeled=[]
+    for line in lines:
+        match=LETTER_DATE_LABEL.search(line)
+        if match:
+            labeled.extend((v,line[:140]) for v,_,_,full in _dates(line[match.end():]) if full)
+    uniq={x[0] for x in labeled}
+    if len(uniq)>1:
+        raise ReviewNeeded('Transfer letter has conflicting labeled issue dates')
+    if len(uniq)==1:
+        d=next(iter(uniq))
+        return PeriodChoice(d.year,d.month,'LETTER DATE: '+labeled[0][1],d.day,d)
+    top=[(d,line[:140]) for line in lines[:16] for d,_,_,full in _dates(line) if full]
+    all_dates={d for line in lines for d,_,_,full in _dates(line) if full}
+    if len({d for d,_ in top})==len(all_dates)==1:
+        d=top[0][0]
+        return PeriodChoice(d.year,d.month,'SINGLE TOP-OF-LETTER DATE: '+top[0][1],d.day,d)
+    raise ReviewNeeded('Transfer letter needs one unambiguous issue date near its top')
 
 
 def extract_cc_period(raw_text: str) -> PeriodChoice:
-    """Month containing most days of explicit full billing date range, inclusive.
-
-    Keep billing closing date for renaming; hold ties/missing boundaries.
-    """
-    ranges = set()
-    for line in raw_text.splitlines():
-        m = CREDIT_RANGE_LABEL.search(line)
+    lines=[re.sub(r'\s+', ' ', v).strip() for v in raw_text.splitlines() if v.strip()]
+    label=re.compile(r'(?i)\b(?:opening\s*[/&-]\s*closing\s+date|'
+                     r'billing\s+(?:period|cycle|dates)|statement\s+period|'
+                     r'period\s+covered)\b\s*[:#-]?\s*')
+    found=set()
+    for i,line in enumerate(lines):
+        m=label.search(line)
         if not m:
             continue
-        found = [(d, explicit) for d, _, _, explicit in _dates(line[m.end():])]
-        if len(found) != 2 or not all(explicit for _, explicit in found):
-            continue
-        start, finish = found[0][0], found[1][0]
-        if finish < start or (finish - start).days > 65:
-            raise ReviewNeeded('Credit card billing period range is reversed or unusually long')
-        ranges.add((start, finish))
-    if len(ranges) != 1:
-        raise ReviewNeeded('CC Statement needs one explicit full billing period start/end range')
-    start, finish = next(iter(ranges))
-    count = {}
-    d = start
-    while d <= finish:
-        key = (d.year, d.month)
-        count[key] = count.get(key, 0) + 1
-        d += timedelta(days=1)
-    most = max(count.values())
-    winners = [key for key, days in count.items() if days == most]
-    if len(winners) != 1:
-        raise ReviewNeeded('CC Statement billing period is split evenly between months')
-    year, month = winners[0]
-    return PeriodChoice(year, month, f'CC BILLING PERIOD: {start.isoformat()} through {finish.isoformat()}, '
-                       f'{most} days in {year:04d}-{month:02d}', finish.day,
-                       date_for_filename=finish)
+        frag=line[m.end():].lstrip(' :–—-')
+        pair=explicit_date_range(frag)
+        if pair is None and i+1<len(lines):
+            pair=explicit_date_range(lines[i+1])
+        if pair is not None:
+            found.add(pair)
+    if len(found)!=1:
+        raise ReviewNeeded('CC Statement needs one unambiguous opening/closing billing period')
+    start,end=next(iter(found));counts={}
+    day=start
+    while day<=end:
+        key=(day.year,day.month)
+        counts[key]=counts.get(key,0)+1
+        day+=timedelta(days=1)
+    most=max(counts.values());winners=[k for k,n in counts.items() if n==most]
+    if len(winners)!=1:
+        raise ReviewNeeded('CC Statement billing period splits evenly between months')
+    y,m=winners[0]
+    return PeriodChoice(y,m,f'CC BILLING PERIOD: {start} through {end}',end.day,end)
 
 
 def extract_document_period(raw_text: str, document_type: str,

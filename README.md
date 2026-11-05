@@ -1,62 +1,57 @@
-# Sorter Bot v0.9 — Python / Power Automate Desktop
+# Sorter Bot v1.0 — local Python document sorter
 
-**v0.9 improves identification, document dates, PDF extraction, and OneDrive-compatible routing.** This is a source-code release; test on a fictional copy before letting it move client documents. The software makes no network/API calls, but OneDrive-synced folders may sync changed files under your organization's policies.
+**v1.0 is a tested source-code update to v0.9.** The review GUI, Trust Mode, Power Automate Desktop launcher, and sorted/unsorted audit reports remain. **Test with fictional documents and leave Default Trust Mode off until work-computer validation.** No client PDFs, payroll details, or populated company Brain are included.
 
-## Installation (Windows, IT-approved environment)
+## Install or upgrade
 
-1. Extract the ZIP into a dedicated folder. Do **not** replace or overwrite your existing v0.8 folder; keep it as a rollback copy.
-2. In PowerShell or Command Prompt, change to the extracted folder, then run `python -m pip install -r requirements.txt` (or use `py -m pip ...` if `py` is installed).
-3. Launch `run_sorter.bat` for the normal review GUI. If you use the Power Automate Desktop **Run application** action, launch `run_from_power_automate.bat` via `cmd.exe /c` and wait for completion. A manual launch always opens the GUI.
-4. Set your own workbook, source and report paths in the GUI; the distributed `settings.json` refers to **fictional demo data**. Do not upload actual client statements or company paths to public services.
-5. Use **Settings → Approved client storage base** for the **existing** parent directory that contains all the client PathTbl locations, e.g. `C:\Users\<username>\OneDrive - Company`. A Pathway outside the chosen root is refused. This is an authorization boundary, not a folder to create. The Brain, Stomach and Reports may be elsewhere beneath the same broad parent, but no destination may overlap a working folder.
-6. Start with a normal GUI **Preview Sort**. Check each suggested destination and document date. **Finalize Decisions / Sort** and **Trust Mode** perform real file moves. Default Trust Mode is **off**.
+1. Extract into a **new directory**. Keep v0.9 for rollback. Do not overwrite a live `settings.json` or populated Sorter Brain without a backup.
+2. In PowerShell or CMD opened in this directory, run `python -m pip install -r requirements.txt` with an IT-approved Python installation. Run `check_environment.bat` to identify the interpreter and confirm `xlrd`, `pypdf`, `PyMuPDF`, and `openpyxl` are actually installed. If `python` is unrecognized, run the environment checker with the exact Python installation your IT department supports.
+3. Launch `run_sorter.bat`. In the GUI, configure the real Sorter Brain, Stomach, Reports, and **Settings → Approved client storage base**. Your operating folders may live under that parent, but PathTbl routes must be client-specific and must not overlap operating folders.
+4. In **Settings**, choose the preferred new month folder style (`##-MMM` or `##-month`), which is no longer shown on the main Sort Documents tab.
+5. Run a normal **Preview Sort**, check dates and destinations, and only then execute approved moves. Use `Inspect Date Clues...` in the document review dialog to examine short candidate-date excerpts locally.
 
-The ZIP includes a fictional `demo_v08` environment and regression tests. To execute tests from the installation folder, run `python -m unittest discover -s tests -v`.
+Power Automate Desktop's **Run application** action can continue to launch `run_from_power_automate.bat` via `cmd.exe /c`, waiting for the process to finish. Default Trust Mode on skips dialogs; off shows the Running File Sort prompt. **Trust Mode makes real file moves, so keep it off during testing.**
 
-## Single Excel Brain
+## Excel Brain — single workbook
 
-Use one `.xlsx` workbook containing Excel **tables** named exactly:
+Two named Excel tables, located by table name (column positions don't matter):
 
 | Worksheet | Table | Columns |
 |---|---|---|
-| `Sorter Brain` | `SorterTbl` | `Client`, `Document Type`, `Institution/provider`, `Name on document`, `Account/Employer Identifier`, `Rename`, optional `File Type` |
+| `Sorter Brain` | `SorterTbl` | `Client`, `Document Type`, `Institution/provider`, `Name on document`, `Account/Employer Identifier`, `Rename`; optional `File Type` and `Additional Identifiers` |
 | `Pathfinder 3e` | `PathTbl` | `Client`, `Document Type`, `Pathway`, `Path Sequence`, `Fiscal Year Start` |
 
-Column order is not significant. If present, `File Type` is read and retained by the GUI Brain editor. `PDF` matches `.pdf`; `Excel` matches `.xls`, `.xlsx`, `.xlsm`, and `.csv`. Blank File Type remains allowed for older brains, but is less decisive when formats overlap. Do not include actual client data in the demo workbook.
+`File Type` narrows matches: `PDF` for PDFs, `Excel` for `.xls`, `.xlsx`, `.xlsm`, and `.csv`. `Document Type` is an output of a matching identification rule, not words required in the file. If linked accounts share a compact ID, formatting-sensitive comparison can separate them. You may **add `Additional Identifiers` as a column *inside the named SorterTbl table*** for distinctive phrases such as `Treasury MMF`; multiple phrases can be separated with `|` or `;`. It is optional; its value strengthens a match but is not required in every statement.
 
-`Document Type` is a **classification output** from the matched row, not an exact text phrase required inside the document. Automatic matching still requires the configured full account/employer identifier **and** one independent corroborating attribute. If several known identifiers occur, unattended matching is permitted only when a uniquely labeled primary account in the document header resolves the ambiguity; otherwise the file stays for review.
+### Path Sequence
 
-`Path Sequence` is one of:
-- **`subfolder/year/month`**: `Pathway` already ends at the appropriate document subfolder; the sorter appends calendar/fiscal year and month.
-- **`year/subfolder/month`**: `Pathway` ends at the base; the sorter appends year, `Document Type` as a subfolder, then month.
+- **`subfolder/year/month`**: Pathway ends at the document-type folder; append the calendar/fiscal year, then month.
+- **`year/subfolder/month`**: Pathway ends before the year; append year, document type, then month.
+- **`none`**: Pathway is the **exact destination folder**. The sorter does not require a reporting date, does not append year/month folders, and **retains the original filename**. Useful for bank-transaction files destined for another cleanup robot.
 
-Existing month folders are reused; missing folders are created **only at execution**, after approval. This works for OneDrive-synced local filesystem paths as long as they are accessible and within the approved base. Month names are inherited from existing siblings where possible.
+The program reuses a uniquely matching existing target-month folder. Unrelated folders and different month-name conventions are ignored. If none exists, it uses the format saved in Settings. If two folders appear to represent the same target month, the document remains in review. Missing destination subfolders are created **only during an approved move**, not during preview. The approved *storage base* must exist.
 
-## Document dates and classification
+### Document-specific date policies
 
-- **Bank statements and other period reports:** use labeled statement/reporting period evidence; do not infer from file creation time or download filename.
-- **Transfer Letter / Schwab Letter:** use a single unambiguous labeled document issue/letter date.
-- **CC Statement / Credit Card Statement:** use the calendar month containing the most **inclusive days** in a clearly stated billing-period range, while naming the file with the actual closing date. An equal split or incomplete range requires review.
-- The output CSV records **both** accounting period (`document_period`) and actual document date (`document_date`), because these may differ.
-- For documents missing exact dates, or whose dates conflict, the sorter holds them for human correction instead of guessing.
+- Bank statements and reporting-period documents prioritize a labeled period or a consistent, recognizable statement range, excluding unrelated interest and comparison periods. Full document date is required for date-based naming.
+- Credit card statements recognize opening/closing billing ranges (including `Opening/Closing Date: 09/07/26 - 10/06/26`) and route by the calendar month containing the most billing days, but name the file using the actual closing date. Tied month counts require review.
+- Transfer letters accept an explicitly labeled issue date, or one **unique full date near the top** when the entire letter contains no conflicting dates.
+- `Path Sequence=none` requires **no period at all**, but still requires reliable client identification and an unambiguous approved route.
+- A payroll journal uses its identifiable payroll period. The exact naming-date policy can be revisited for particular client requirements.
 
-## PDF and legacy Excel support
+## PDF and Excel handling
 
-- `.xls` is supported via `xlrd` (installed by requirements file). `.xlsx` and `.xlsm` use `openpyxl`; `.csv` and `.txt` have text-based readers.
-- PDF text extraction first uses `pypdf`, then `PyMuPDF` for sparse or unreadable text. Encryption that opens with an empty password is permitted; a PDF requiring a password is held for review.
-- **Optional local OCR** is off by default. It requires an IT-approved local Tesseract installation and language data accessible to PyMuPDF. Turn it on in Settings only after a fictional test. No remote OCR or AI service is called.
-- Only the first 12 PDF pages and a capped number of spreadsheet cells are read by default to control workload. If needed identification text is beyond these limits, the document can still require review.
+PDF extraction starts with `pypdf` and can fall back to PyMuPDF in **natural drawing order** (`sort=False`), which is more reliable on some payroll journals. PDF parser warnings are reduced, while unrecoverable failures become review reasons. Optional Tesseract-based local OCR remains off by default and needs IT approval. Files requiring a real PDF password remain unsorted. Legacy `.xls` files require **`xlrd` in the same Python environment used to launch the sorter**; run `check_environment.bat` if `.xls` fails.
 
-## Power Automate / Trust Mode
+## Safety and limitations
 
-- Manual launch: `run_sorter.bat` → normal review GUI.
-- Power Automate launch: `run_from_power_automate.bat` → "Running File Sort" dialog offering **Run Trust Mode**, unless **Default Trust Mode** is enabled in the GUI Settings tab.
-- Trust Mode opens no review GUI, moves only uniquely identified `READY` documents, and writes standard CSV audit reports plus `LATEST_AUTOMATION_STATUS.json` to the configured reports folder.
-- Trust Mode never overwrites existing destinations and does not try to bypass password-protected documents. Uncertain documents remain in Stomach and are reported.
+- The sorter reads locally and does not call remote services; files under OneDrive-synced folders may still sync according to your company's settings.
+- `READY` means the bot found a qualifying identification, date (where required), and unique route—not that the content is independently audited.
+- Existing destinations are never overwritten; the executor verifies source contents and rechecks routes and collisions before moving.
+- Where multiple account identifiers appear in one direct-intake CSV, automatic sorting requires corroborating evidence, a single client/document-type route, and no known other-client account identifier. Unknown or competing clients remain in review.
+- A single blank month-only date is **not** silently renamed to month-end. The original filename is retained only for `none` routes.
+- Windows executable building, work-PC Python dependencies, Power Automate integration, OneDrive permissions, and customer document-specific layouts must still be validated in your approved environment.
 
-## Known limitations / verification still required
+## Tests
 
-- Windows executable building (`build_exe.bat`), OneDrive sync semantics, corporate permissions, and PAD invocation were **not** validated in the Linux test environment; verify on an IT-approved Windows machine.
-- Optional OCR requires separate approved installation and may not read every scanned payroll PDF. A non-password-protected PDF may still have no extractable text without OCR.
-- Existing unsanitized spreadsheet imports, unusual masking, file naming, OCR mistakes, and date-label variations may still require manual review.
-- Keep an independent copy of source files during test runs; a successful preview is not authorization for unattended sorting.
+Run `python -m unittest discover -s tests -v` from the project folder. The release includes fictional tests covering v0.8, v0.9, and v1.0. The sensitive payroll PDF supplied during debugging is **not included**. The build was independently checked locally against its date text, confirming an October period using the alternative PDF extraction order.

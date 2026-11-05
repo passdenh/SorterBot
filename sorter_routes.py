@@ -13,7 +13,7 @@ def norm(value):
 
 RULE_COLUMNS = ('Client', 'Document Type', 'Pathway', 'Path Sequence', 'Fiscal Year Start')
 RULE_LABELS = {v: v for v in RULE_COLUMNS}
-SEQUENCES = {'subfolder/year/month', 'year/subfolder/month'}
+SEQUENCES = {'subfolder/year/month', 'year/subfolder/month', 'none'}
 
 
 @dataclass(frozen=True)

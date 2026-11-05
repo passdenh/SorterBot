@@ -1,4 +1,4 @@
-"""Sorter Bot v0.8: desktop GUI, editable routing brain and reviewed corrections."""
+"""Sorter Bot v1.0: desktop GUI, editable routing brain and reviewed corrections."""
 import json
 import os
 import subprocess
@@ -92,12 +92,7 @@ class SorterApp(tk.Tk):
             ttk.Entry(pathframe, textvariable=var).grid(row=index, column=1, sticky='ew', padx=8)
             ttk.Button(pathframe, text='Browse...', command=lambda v=var, k=kind, ky=key: self.browse(v, k, ky)).grid(row=index, column=2)
         pathframe.columnconfigure(1, weight=1)
-        ttk.Label(pathframe, text='New month folder style:').grid(row=3, column=0, sticky='w', pady=4)
         self.month_style = tk.StringVar(value=self.data.get('default_month_style', '##-MMM'))
-        ttk.Combobox(pathframe, textvariable=self.month_style, values=('##-MMM', '##-month'),
-                     state='readonly', width=15).grid(row=4, column=1, sticky='w', padx=8)
-        ttk.Label(pathframe, text='Existing year/month folders are reused. Missing folders are created after approval.',
-                  foreground='#555555').grid(row=4, column=1, sticky='w', padx=8)
         actions = ttk.Frame(self.sort_tab)
         actions.pack(fill='x', pady=10)
         ttk.Button(actions, text='Save Paths', command=self.save).pack(side='left', padx=(0, 8))
@@ -143,11 +138,11 @@ class SorterApp(tk.Tk):
         self.brain_status = tk.StringVar(value='Click Reload from Excel to view rules.')
         ttk.Label(self.brain_tab, textvariable=self.brain_status, font=('Segoe UI', 10)).pack(anchor='w', pady=(0, 6))
         labels = tuple(COLUMN_LABELS[k] for k in COLUMNS)
-        sizes = (150, 150, 85, 170, 165, 200, 260)
+        sizes = (150, 150, 85, 165, 160, 170, 215, 190)
         self.brain_table = self.make_table(self.brain_tab, COLUMNS, labels, sizes)
         self.brain_table.bind('<Double-1>', lambda _: self.edit_selected())
         ttk.Label(self.brain_tab,
-                  text='File Type (PDF or Excel) narrows the rule set; Document Type is the output category. Routing is configured in the adjacent PathTbl tab.',
+                  text='File Type narrows matches. Optional Additional Identifiers accepts phrases separated by | or ;. Add that column inside SorterTbl in Excel before editing here.',
                   wraplength=1050, foreground='#555555').pack(anchor='w', pady=8)
 
     def inspect_brain_structure(self):
@@ -220,7 +215,7 @@ class SorterApp(tk.Tk):
                                             (190, 200, 390, 185, 160))
         self.routes_table.bind('<Double-1>', lambda _: self.route_edit_selected())
         ttk.Label(self.routes_tab,
-                  text='For year/subfolder/month, the subfolder name comes from Document Type. '
+                  text='Path Sequence none places files directly into Pathway without a date. For year/subfolder/month, the subfolder name comes from Document Type. '
                        'For subfolder/year/month, Pathway already includes the document subfolder.',
                   foreground='#555555', wraplength=1040).pack(anchor='w', pady=7)
 
@@ -372,6 +367,11 @@ class SorterApp(tk.Tk):
         self.approved_root = tk.StringVar(value=self.data.get('destination_root', ''))
         ttk.Entry(root_row, textvariable=self.approved_root).pack(side='left', fill='x', expand=True, padx=(0, 8))
         ttk.Button(root_row, text='Browse...', command=lambda: self.browse(self.approved_root, 'dir', 'destination_root')).pack(side='right')
+        month_frame = ttk.LabelFrame(self.settings_tab, text='Month folder preference', padding=10)
+        month_frame.pack(fill='x', pady=(0, 12))
+        ttk.Label(month_frame, text='Reuse a uniquely matching month; this setting controls newly created folders.').pack(anchor='w')
+        ttk.Combobox(month_frame, textvariable=self.month_style, values=('##-MMM', '##-month'),
+                     state='readonly', width=18).pack(anchor='w', pady=(7, 0))
         ttk.Label(self.settings_tab, text='PDF reading', font=('Segoe UI', 11, 'bold')).pack(anchor='w', pady=(6, 6))
         self.enable_ocr = tk.BooleanVar(value=bool(self.data.get('enable_ocr', False)))
         ttk.Checkbutton(self.settings_tab, text='Enable optional local OCR fallback (requires approved Tesseract setup)',
@@ -570,6 +570,7 @@ class SorterApp(tk.Tk):
         bar.pack(side='bottom', fill='x', pady=(12, 0))
         ttk.Button(bar, text='Close', command=dialog.destroy).pack(side='right', padx=(8, 0))
         if item.status in ('REVIEW', 'READY'):
+            ttk.Button(bar, text='Inspect Date Clues...', command=lambda: self.inspect_date_clues(item)).pack(side='left', padx=(0, 7))
             def show_correction():
                 dialog.destroy()
                 self.correct_selected()  # waits for the correction window to close
@@ -579,14 +580,14 @@ class SorterApp(tk.Tk):
         if item.status == 'REVIEW':
             def decide(approve):
                 if approve:
-                    if not item.target_path or not item.document_period or not item.rule_row:
+                    if not item.target_path or (not item.document_period and item.path_sequence != 'none') or not item.rule_row:
                         messagebox.showwarning('Cannot approve',
                             'The bot has no complete dated destination. The item remains REVIEW. '
                             'Update its rule/date information and preview again.', parent=dialog)
                         return
                     if not messagebox.askyesno('Verify manual approval',
                         'Have you independently opened and verified the document, the client/account, '
-                        'the reporting month and the EXACT proposed destination?\n\n'
+                        'the reporting month (if required) and the EXACT proposed destination?\n\n'
                         f'{item.source_filename}\n→ {item.target_path}\n\n'
                         'This action bypasses automatic identity requirements. '
                         'The manual approval will be recorded in audit reports.', parent=dialog):
@@ -608,8 +609,29 @@ class SorterApp(tk.Tk):
                 dialog.destroy()
             ttk.Button(bar, text='Reject / Leave Unsorted', command=lambda: decide(False)).pack(side='right', padx=6)
             ttk.Button(bar, text='Approve Suggested Destination',
-                       state='normal' if item.target_path and item.document_period and item.rule_row else 'disabled',
+                       state='normal' if item.target_path and (item.document_period or item.path_sequence == 'none') and item.rule_row else 'disabled',
                        command=lambda: decide(True)).pack(side='right', padx=6)
+
+    def inspect_date_clues(self, item):
+        """Show short extracted date contexts locally; never write text to reports."""
+        try:
+            from sorter_core import extract_document
+            from sorter_periods import date_diagnostics
+            raw = extract_document(Path(item.source_path), enable_ocr=bool(self.enable_ocr.get()))
+            clues = date_diagnostics(raw, item.document_type)
+            dialog = tk.Toplevel(self)
+            dialog.title('Local date diagnostics — ' + item.source_filename)
+            dialog.geometry('940x560')
+            pane = ttk.Frame(dialog, padding=12)
+            pane.pack(fill='both', expand=True)
+            ttk.Label(pane, text='Read-only local date clues. No document text is uploaded or saved.').pack(anchor='w', pady=(0, 8))
+            editor = tk.Text(pane, wrap='word', font=('Consolas', 10))
+            editor.pack(fill='both', expand=True)
+            editor.insert('1.0', '\n'.join(clues) if clues else 'No date patterns extracted.')
+            editor.configure(state='disabled')
+            ttk.Button(pane, text='Close', command=dialog.destroy).pack(anchor='e', pady=8)
+        except Exception as exc:
+            messagebox.showerror('Date diagnostics unavailable', str(exc))
 
     def correct_selected(self):
         """A human chooses named categories; no manual paths can be entered here."""
@@ -677,7 +699,7 @@ class SorterApp(tk.Tk):
         ttk.Entry(frame, textvariable=day_var, width=12).grid(row=7, column=1, sticky='w')
         ttk.Label(frame, text=fields[5][0]).grid(row=8, column=0, sticky='w', pady=7)
         ttk.Entry(frame, textvariable=notes_var, width=70).grid(row=8, column=1, sticky='w')
-        ttk.Label(frame, text='Enter the exact day shown on the document (not an assumed month end). After choosing values, click Check Proposed Destination. Review the full path, then approve. '
+        ttk.Label(frame, text='For Path Sequence none, date fields are ignored. Otherwise enter the exact date, not assumed month end. Check the full destination before approval. '
                   'This action bypasses automatic identity/date matching and is auditable.',
                   foreground='#555555', wraplength=770).grid(row=9, column=0, columnspan=2, sticky='w', pady=10)
         proposed_text = tk.StringVar(value='No corrected destination calculated yet.')
@@ -692,13 +714,16 @@ class SorterApp(tk.Tk):
             staged['item'] = None
             approve_button.configure(state='disabled')
             try:
-                if not year_var.get().strip().isdigit():
+                from sorter_routes import choose_route
+                direct = choose_route(routes, client_var.get(), type_var.get()).path_sequence == 'none'
+                if not direct and not year_var.get().strip().isdigit():
                     raise ValueError('Enter the four-digit reporting year')
-                if month_var.get() not in list(calendar.month_name):
+                if not direct and month_var.get() not in list(calendar.month_name):
                     raise ValueError('Choose a reporting month')
-                month = list(calendar.month_name).index(month_var.get())
+                month = 1 if direct else list(calendar.month_name).index(month_var.get())
                 choice = propose_correction(self.plan, item, client_var.get(), type_var.get(),
-                                            int(year_var.get()), month, notes_var.get(), int(day_var.get()) if day_var.get().strip().isdigit() else None)
+                                            2000 if direct else int(year_var.get()), month, notes_var.get(),
+                                            int(day_var.get()) if day_var.get().strip().isdigit() and not direct else None)
                 staged['item'] = choice
                 proposed_text.set('Corrected destination:\n' + choice.target_path + '\n\n'
                                   'Note: original identification was NOT asserted correct; manual override is recorded.')
@@ -712,9 +737,12 @@ class SorterApp(tk.Tk):
                 return
             # Ensure user did not edit any field after calculating proposal.
             try:
+                from sorter_routes import choose_route
+                direct = choose_route(routes, client_var.get(), type_var.get()).path_sequence == 'none'
                 fresh = propose_correction(self.plan, item, client_var.get(), type_var.get(),
-                                           int(year_var.get()), list(calendar.month_name).index(month_var.get()),
-                                           notes_var.get(), int(day_var.get()) if day_var.get().strip().isdigit() else None)
+                                           2000 if direct else int(year_var.get()),
+                                           1 if direct else list(calendar.month_name).index(month_var.get()),
+                                           notes_var.get(), int(day_var.get()) if day_var.get().strip().isdigit() and not direct else None)
             except Exception as exc:
                 messagebox.showerror('Correction invalid', str(exc), parent=d)
                 return
@@ -722,7 +750,7 @@ class SorterApp(tk.Tk):
                 messagebox.showwarning('Changed selection', 'Selections changed after calculation. Check the proposed destination again.', parent=d)
                 return
             if not messagebox.askyesno('Authorize manual correction',
-                'Have you opened the source document and verified client, document type, and full statement/report date?\n\n'
+                'Have you verified client, document type, and date if required?\n\n'
                 + choice.target_path + '\n\nThis file will move only after Finalize Decisions / Sort.', parent=d):
                 return
             self.plan.items[ix] = fresh
@@ -821,7 +849,7 @@ class SorterApp(tk.Tk):
         dialog.title('Edit Brain rule' if editing else 'Add Brain rule')
         dialog.transient(self)
         dialog.grab_set()
-        dialog.geometry('760x585')
+        dialog.geometry('820x660')
         body = ttk.Frame(dialog, padding=14)
         body.pack(fill='both', expand=True)
         widgets = {}
@@ -837,8 +865,8 @@ class SorterApp(tk.Tk):
             if not any(updated.values()):
                 messagebox.showerror('Blank row', 'Enter at least one field, or cancel.', parent=dialog)
                 return
-            if not updated['Client'] or not updated['Document Type'] or not updated['Rename']:
-                messagebox.showerror('Missing required fields', 'Client, Document Type, and Rename are required.', parent=dialog)
+            if not updated['Client'] or not updated['Document Type']:
+                messagebox.showerror('Missing required fields', 'Client and Document Type are required. Rename may be blank for direct intake.', parent=dialog)
                 return
             if editing:
                 updated['_excel_row'] = existing.get('_excel_row')

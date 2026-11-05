@@ -30,7 +30,7 @@ TABLES = {
 
 # v0.9: the File Type column is optional for old workbooks but read and
 # preserved whenever it exists in the user's SorterTbl.
-OPTIONAL_COLUMNS = {'SorterTbl': ('File Type',), 'PathTbl': ()}
+OPTIONAL_COLUMNS = {'SorterTbl': ('File Type', 'Additional Identifiers'), 'PathTbl': ()}
 
 
 @dataclass

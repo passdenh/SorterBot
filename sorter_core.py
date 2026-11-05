@@ -1,4 +1,4 @@
-"""Sorter Bot v0.9 — conservative, offline-first sorting engine.
+"""Sorter Bot v1.0 — conservative, offline-first sorting engine.
 
 All client documents remain on the computer running this code. No network calls.
 """
@@ -54,6 +54,7 @@ class Rule:
     rule_row: str
     fiscal_start_month: str = ''
     date_label: str = ''
+    additional_identifiers: str = ''
 
 
 @dataclass
@@ -196,13 +197,13 @@ def read_rules(brain: Path, sheet_hint: str = '') -> tuple[list[Rule], str]:
         for row in records:
             if not row['Client'] or not row['Document Type']:
                 raise ValueError(f'SorterTbl row {row["_excel_row"]}: Client and Document Type required')
-            if not row['Rename']:
-                raise ValueError(f'SorterTbl row {row["_excel_row"]}: Rename required')
+            # Blank Rename is permitted only for a date-free direct-drop route.
             rules.append(Rule(
                 client=row['Client'], document_type=row['Document Type'], file_type=row.get('File Type', ''),
                 provider=row['Institution/provider'], name_on_document=row['Name on document'],
                 identifier=row['Account/Employer Identifier'], rename_prefix=row['Rename'],
-                pathway='', rule_row=f'Sorter Brain!{row["_excel_row"]}'))
+                pathway='', rule_row=f'Sorter Brain!{row["_excel_row"]}',
+                additional_identifiers=row.get('Additional Identifiers', '')))
         if not rules:
             raise ValueError('SorterTbl has no usable identification rules')
         return rules, source
@@ -226,6 +227,12 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
     ext = path.suffix.lower()
     texts: list[str] = []
     if ext == '.pdf':
+        # Suppress repetitive low-level warnings while retaining meaningful
+        # extraction failures in the REVIEW record.
+        import logging
+        pdf_logger = logging.getLogger('pypdf')
+        previous_level = pdf_logger.level
+        pdf_logger.setLevel(logging.ERROR)
         pypdf_problem = None
         try:
             reader = PdfReader(str(path), strict=False)
@@ -245,19 +252,23 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
             raise
         except Exception as exc:
             pypdf_problem = exc
+        finally:
+            pdf_logger.setLevel(previous_level)
         native = '\n'.join(texts)
-        # PyMuPDF handles some PDFs with a broken text order or unusual fonts.
-        # Try it only for sparse output, and preserve the pypdf text if better.
-        if len(normalize(native)) < 30:
+        # PyMuPDF natural drawing order often restores date labels in payroll PDFs.
+        # Evaluate it if the native reader is sparse OR lacks useful date context.
+        if len(normalize(native)) < 30 or not __import__('re').search(
+                r'(?i)\b(?:period\s+start|statement\s+period|billing\s+period)\b', native):
             try:
                 import pymupdf
                 with pymupdf.open(str(path)) as pdf:
                     if pdf.needs_pass and not pdf.authenticate(''):
                         raise ReviewNeeded('PDF requires a password; leave unsorted for review')
-                    text_parts = [page.get_text('text', sort=True) or ''
+                    text_parts = [page.get_text('text', sort=False) or ''
                                   for page in list(pdf)[:max_pdf_pages]]
                     alternative = '\n'.join(text_parts)
-                    if len(normalize(alternative)) > len(normalize(native)):
+                    useful = lambda t: len(re.findall(r'(?i)\b(?:period\s+start|statement\s+period|opening/closing|billing\s+period)\b', t))
+                    if (len(normalize(native)) < 30 or useful(alternative) > useful(native)) and len(normalize(alternative)) > 30:
                         native = alternative
                     if enable_ocr and len(normalize(native)) < 30:
                         ocr_parts = []
@@ -355,6 +366,31 @@ def contains_phrase(haystack_norm: str, needle: str) -> bool:
     return bool(v) and f' {v} ' in f' {haystack_norm} '
 
 
+def literal_identifier_match(raw: str, identifier: str) -> bool:
+    if len(compact(identifier)) < 4:
+        return False
+    return bool(re.search(r'(?<![A-Za-z0-9])'+re.escape(identifier.strip())+r'(?![A-Za-z0-9])',raw,re.I))
+
+
+def csv_primary_account_match(path: Path, assessments):
+    """Disambiguate ONLY with a unique column-1 account plus column-2 name pair."""
+    try:
+        with path.open(encoding='utf-8-sig',errors='replace',newline='') as f:
+            rows=list(csv.reader(f))[:30]
+    except (OSError,csv.Error):
+        return None
+    winners=set()
+    for row in rows:
+        if len(row)<2:
+            continue
+        for a in assessments:
+            if (a.identifier_matched and a.rule.name_on_document and
+                contains_identifier(row[0],a.rule.identifier) and
+                contains_phrase(normalize(row[1]),a.rule.name_on_document)):
+                winners.add(a.rule.rule_row)
+    return next((a for a in assessments if a.rule.rule_row in winners),None) if len(winners)==1 else None
+
+
 def contains_identifier(raw_text: str, identifier: str) -> bool:
     """Match an ID as complete contiguous tokens, never inside a longer number.
 
@@ -430,6 +466,9 @@ def assess_rule(rule: Rule, extension: str, raw_text: str,
         ok = (document_type_matches(normalized, value, aliases) if field == 'document_type'
               else contains_phrase(normalized, value))
         (matched if ok else missing).append(field)
+    extras=[t.strip() for t in re.split(r'[|;]',rule.additional_identifiers) if t.strip()]
+    if extras and any(contains_phrase(normalized,term) for term in extras):
+        matched.append('additional_identifiers')
     id_matched = bool(rule.identifier) and contains_identifier(raw_text, rule.identifier)
     if rule.identifier and not id_matched:
         missing.insert(0, 'identifier')
@@ -453,7 +492,7 @@ def approve_review_item(item: Item) -> None:
     """User must confirm manually in GUI; never infer this decision automatically."""
     if item.status != 'REVIEW':
         raise ValueError('Only REVIEW files can be manually approved')
-    if not item.rule_row or not item.target_path or not item.document_date:
+    if not item.rule_row or not item.target_path or (not item.document_date and item.path_sequence != 'none'):
         raise ValueError('No complete, dated destination suggestion. Cannot approve until resolved.')
     if Path(item.target_path).exists():
         raise ValueError('Suggested destination already exists. Resolve filename conflict before approval.')
@@ -510,6 +549,11 @@ def destination(rule: Rule, original: Path, dest_root: Path, allow_absolute: boo
         base = (dest_root / folder).resolve()
     if not inside(base, dest_root):
         raise ValueError(f'PathTbl Pathway is outside approved destination root. Pathway: {base}; approved root: {dest_root}. Update Settings > Approved client storage base, not the month folder.')
+    if path_sequence == 'none':
+        target=base / original.name
+        if not inside(target,dest_root):
+            raise ValueError('Direct destination outside approved storage base')
+        return target,base,'',''
     if period is None:
         raise ReviewNeeded('Statement/reporting date not verified')
     year_name = year_folder(period, fiscal_start_month)
@@ -623,29 +667,45 @@ def preview(settings: dict) -> Plan:
                                          if a.identifier_matched}
                     chosen = None
                     is_auto = False
-                    if len(found_identifiers) > 1 and not (
-                        len(auto) == 1 and primary_identifier_in_header(raw, auto[0].rule.identifier,
-                                                                         [a.rule.identifier for a in assessments if a.identifier_matched])):
-                        item.reason = 'Multiple different Brain account/employee identifiers found; verify primary account in report header'
-                    elif len(auto) > 1:
-                        item.reason = ('Ambiguous: multiple qualifying Brain rules: '
-                                       + ', '.join(a.rule.rule_row for a in auto))
-                    elif len(auto) == 1:
-                        chosen, is_auto = auto[0], True
-                    else:
-                        # Suggestions deliberately need stronger corroboration
-                        # without an ID. Do not guess between tied candidates.
-                        possible = [a for a in assessments if a.suggestable]
-                        if possible:
-                            best = max(a.priority for a in possible)
-                            winners = [a for a in possible if a.priority == best]
-                            if len(winners) == 1:
-                                chosen = winners[0]
-                            else:
-                                item.reason = ('Ambiguous: multiple equally plausible review suggestions: '
-                                               + ', '.join(a.rule.rule_row for a in winners))
+                    # If compact identifiers collide, exact formatting or a
+                    # distinctive configured phrase can break the tie.
+                    if len(auto)>1:
+                        exact=[a for a in auto if literal_identifier_match(raw,a.rule.identifier)]
+                        extras=[a for a in auto if 'additional_identifiers' in a.matched]
+                        if len(exact)==1:
+                            auto=exact
+                        elif len(extras)==1:
+                            auto=extras
+                    if len(found_identifiers)>1:
+                        selected=csv_primary_account_match(path,auto) if path.suffix.lower()=='.csv' else None
+                        if selected:
+                            auto=[selected]
                         else:
-                            item.reason = 'No unique Brain rule with sufficient evidence for a destination suggestion'
+                            keys={(route_norm(a.rule.client),route_norm(a.rule.document_type)) for a in auto}
+                            matched_clients={route_norm(a.rule.client) for a in assessments if a.identifier_matched}
+                            same_client_direct=(len(keys)==1 and len(auto)>0 and
+                                matched_clients=={next(iter(keys))[0]} and
+                                all(route_map.get(k) and route_map[k].path_sequence=='none' for k in keys))
+                            if same_client_direct:
+                                auto=[max(auto,key=lambda a:(len(a.matched),a.rule.rule_row))]
+                            else:
+                                auto=[]
+                                item.reason='Multiple Brain identifiers found; verify primary account/client'
+                    if len(auto)>1:
+                        item.reason='Ambiguous: multiple qualifying Brain rules: '+', '.join(a.rule.rule_row for a in auto)
+                    elif len(auto)==1:
+                        chosen,is_auto=auto[0],True
+                    elif not item.reason:
+                        possible=[a for a in assessments if a.suggestable]
+                        if possible:
+                            best=max(a.priority for a in possible)
+                            winners=[a for a in possible if a.priority==best]
+                            if len(winners)==1:
+                                chosen=winners[0]
+                            else:
+                                item.reason='Ambiguous review suggestions: '+', '.join(a.rule.rule_row for a in winners)
+                        else:
+                            item.reason='No unique Brain rule with sufficient evidence'
                     if chosen:
                         rule = chosen.rule
                         item.client, item.document_type, item.rule_row = rule.client, rule.document_type, rule.rule_row
@@ -654,13 +714,19 @@ def preview(settings: dict) -> Plan:
                                       if not chosen.identifier_matched else
                                       'Identifier found, but no independent second matching field')
                         try:
-                            from sorter_periods import extract_document_period
-                            period = extract_document_period(raw, rule.document_type, rule.date_label)
-                            item.document_period, item.period_evidence = period.iso, period.evidence
-                            item.document_date = period.actual_date_iso
                             route = route_map.get((route_norm(rule.client), route_norm(rule.document_type)))
                             if route is None:
                                 raise ReviewNeeded('No PathTbl entry for client/document type; correct PathTbl')
+                            if route.path_sequence=='none':
+                                period=None
+                                item.document_period=''
+                                item.document_date=''
+                                item.period_evidence='Direct intake; date not required'
+                            else:
+                                from sorter_periods import extract_document_period
+                                period=extract_document_period(raw,rule.document_type,rule.date_label)
+                                item.document_period,item.period_evidence=period.iso,period.evidence
+                                item.document_date=period.actual_date_iso
                             month_num = fiscal_start(route.fiscal_start_month)
                             dest_rule = replace(rule, pathway=route.pathway)
                             item.identification_prefix = rule.rename_prefix
@@ -681,7 +747,7 @@ def preview(settings: dict) -> Plan:
                                 item.reason = 'Destination filename already exists; no overwrite'
                             elif is_auto:
                                 item.status = 'READY'
-                                item.reason = 'Identifier and independent attribute matched; dated target awaiting approval'
+                                item.reason = ('Verified direct intake ready for approval' if route.path_sequence=='none' else 'Identifier and independent attribute matched; dated target awaiting approval')
                             else:
                                 item.reason = 'SUGGESTION ONLY: ' + why_review + '. ' + chosen.evidence
                         except ReviewNeeded as issue:
@@ -722,20 +788,18 @@ def propose_correction(plan: Plan, item: Item, client: str, document_type: str,
         raise ValueError('Only REVIEW or READY documents can have their routing corrected')
     if not notes.strip() or len(notes.strip()) < 5:
         raise ValueError('Enter a short reason for the correction (at least 5 characters)')
-    if not (1900 <= int(year) <= 2100 and 1 <= int(month) <= 12):
-        raise ValueError('Select a valid reporting year (1900–2100) and month')
-    # Full dates cannot be inferred from YYYY-MM alone. A human must verify
-    # and explicitly supply a day unless it was extracted for the same month.
-    if day is None and item.document_date and item.document_date[:7] == f'{int(year):04d}-{int(month):02d}':
-        day = int(item.document_date[-2:])
-    if day is None:
-        raise ValueError('Enter the verified statement/report date day (1–31). Do not assume month end.')
-    from datetime import date
-    try:
-        exact = date(int(year), int(month), int(day))
-    except ValueError as exc:
-        raise ValueError('Invalid date; check the verified day for this month') from exc
-    route = choose_route(plan.routes, client, document_type)
+    route = choose_route(plan.routes,client,document_type)
+    direct=route.path_sequence=='none'
+    exact=None
+    if not direct:
+        if not (1900<=int(year)<=2100 and 1<=int(month)<=12):
+            raise ValueError('Select a valid reporting year/month')
+        if day is None and item.document_date and item.document_date[:7]==f'{int(year):04d}-{int(month):02d}':
+            day=int(item.document_date[-2:])
+        if day is None:
+            raise ValueError('Enter exact verified date day (not assumed month end)')
+        from datetime import date
+        exact=date(int(year),int(month),int(day))
     fiscal = (fiscal_start(route.fiscal_start_month) if route.fiscal_start_month else
               plan.fiscal_by_client.get(compact(route.client), 1))
     source = Path(item.source_path)
@@ -746,12 +810,12 @@ def propose_correction(plan: Plan, item: Item, client: str, document_type: str,
                          and route_norm(r.document_type) == route_norm(document_type)}
     prefix = (item.identification_prefix if same_type and item.identification_prefix else
               next(iter(matching_prefixes)) if len(matching_prefixes) == 1 else '')
-    if not prefix:
-        raise ValueError('Multiple Rename values for client/type. Select a specific identified rule before manual correction.')
+    if not prefix and not direct:
+        raise ValueError('Missing or ambiguous Rename value for this client/type')
     rule = Rule(route.client, route.document_type, source.suffix.lstrip('.'), '', '', '',
                 prefix, route.pathway, route.route_row)
     target, base, yy, mm = destination(rule, source, Path(plan.destination_root),
-                                       plan.allow_absolute_paths, PeriodChoice(int(year), int(month), 'MANUAL DATE', exact.day),
+                                       plan.allow_absolute_paths, None if direct else PeriodChoice(int(year), int(month), 'MANUAL DATE', exact.day),
                                        fiscal, plan.month_style,
                                        route.document_type if route.path_sequence == 'year/subfolder/month' else '',
                                        route.path_sequence)
@@ -769,9 +833,9 @@ def propose_correction(plan: Plan, item: Item, client: str, document_type: str,
     adjusted.original_target_path = item.original_target_path or item.target_path
     adjusted.original_review_reason = item.original_review_reason or item.reason
     adjusted.client, adjusted.document_type = route.client, route.document_type
-    adjusted.document_period = f'{int(year):04d}-{int(month):02d}'
-    adjusted.document_date = exact.isoformat()
-    adjusted.period_evidence = 'MANUAL PERIOD OVERRIDE: independently verified by accountant'
+    adjusted.document_period = '' if direct else f'{int(year):04d}-{int(month):02d}'
+    adjusted.document_date = '' if direct else exact.isoformat()
+    adjusted.period_evidence = 'MANUAL DIRECT INTAKE (no date required)' if direct else 'MANUAL PERIOD OVERRIDE: independently verified by accountant'
     adjusted.target_path, adjusted.target_filename = str(target), target.name
     adjusted.folder_base, adjusted.fiscal_month_number = str(base), fiscal
     adjusted.year_folder, adjusted.month_folder = yy, mm
@@ -779,7 +843,7 @@ def propose_correction(plan: Plan, item: Item, client: str, document_type: str,
     adjusted.path_sequence, adjusted.routing_source = route.path_sequence, route.route_row
     adjusted.default_month_style = plan.month_style
     adjusted.review_notes = notes.strip()
-    adjusted.manual_correction = f'{route.client} | {route.document_type} | {adjusted.document_date}'
+    adjusted.manual_correction = f'{route.client} | {route.document_type} | {adjusted.document_date or "direct intake"}'
     adjusted.rule_row = route.route_row  # explicit route, not asserted identity recognition
     adjusted.status = 'APPROVED'
     adjusted.review_decision = 'APPROVED_CORRECTED'
@@ -885,6 +949,8 @@ def execute(plan: Plan) -> tuple[Path, Path, dict]:
                             raise ValueError('Month/year naming changed; preview again')
                         if dst.parent.resolve() != expected_parent.resolve():
                             raise ValueError('Target folder no longer matches approved route; preview again')
+                    if item.path_sequence=='none' and (dst.parent.resolve()!=Path(item.folder_base).resolve() or dst.name!=src.name):
+                        raise ValueError('Direct intake target changed; preview again')
                     if dst.exists():
                         raise ValueError('Destination exists; refusing to overwrite')
                     dst.parent.mkdir(parents=True, exist_ok=True)
