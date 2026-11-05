@@ -1,4 +1,4 @@
-"""Sorter Bot v1.3: desktop GUI, editable routing brain and reviewed corrections."""
+"""Sorter Bot v1.3.1: desktop GUI, editable routing brain and reviewed corrections."""
 import json
 import os
 import subprocess

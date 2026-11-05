@@ -1,4 +1,4 @@
-"""Sorter Bot v1.3 — conservative, offline-first sorting engine.
+"""Sorter Bot v1.3.1 — conservative, offline-first sorting engine.
 
 All client documents remain on the computer running this code. No network calls.
 """

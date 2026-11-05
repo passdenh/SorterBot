@@ -252,9 +252,59 @@ def select_month_folder(base: Path, year_name: str, month: int, default_style: s
     return f'{month:02d}-{label}'
 
 
+# Credit card pricing disclosures often contain an old date (e.g. 'accurate
+# as of 12/31/2025'). That is not an accounting statement date. Keep this
+# exclusion tightly tied to disclosure language so valid 'As Of' balances
+# in ordinary statements still work.
+CREDIT_DISCLOSURE_CONTEXT = re.compile(
+    r'(?i)\b(?:information\s+about\s+the\s+cost\s+of\s+(?:the|your)\s+credit\s+card\s+account|'
+    r'credit\s+card\s+(?:cost|pricing|rate)\s+disclosure)\b')
+
 NEGATIVE_DATE_CONTEXT = re.compile(r'(?i)\b(?:interest\s+(?:earned|accrued|period)|'
-                                   r'prior\s+period|previous\s+period|comparison|service\s+fee|'
-                                   r'payment\s+due|due\s+date|run\s+date|reconciled\s+on)\b')
+                                   r'prior\s+period|previous\s+period|comparison|service\s+fee|fee\s+period|'
+                                   r'payment\s+due|due\s+date|run\s+date|reconciled\s+on|'
+                                   r'information\s+about\s+the\s+cost\s+of\s+(?:the|your)\s+credit\s+card\s+account|'
+                                   r'credit\s+card\s+(?:cost|pricing|rate)\s+disclosure)\b')
+
+# Repeated, page-numbered statement dates are reliable fallback evidence
+# when no primary statement period/closing date is available. A single
+# dated page header is *not* enough for an automatic decision.
+STATEMENT_PAGE_DATE = re.compile(
+    rf'^\s*(?P<date>(?:{MONTH_LOOKUP})\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\s*,?\s*(?:19|20)\d{{2}}|'
+    rf'\d{{1,2}}[./-]\d{{1,2}}[./-](?:(?:19|20)\d{{2}}|\d{{2}}))'
+    rf'\s+(?:Page|Pg\.?)\s*(?P<page>\d{{1,3}})\s*(?:of|/)\s*(?P<total>\d{{1,3}})\b',
+    re.IGNORECASE)
+
+
+def extract_repeated_statement_header_date(raw_text: str) -> PeriodChoice:
+    """Require 2+ unique numbered pages displaying one identical full date.
+
+    This is used only as a late fallback for bank/credit card statements, not
+    generic documents. A second conflicting header date always requires review.
+    """
+    candidates: dict[date, set[int]] = {}
+    for line in raw_text.splitlines():
+        match = STATEMENT_PAGE_DATE.match(re.sub(r'\s+', ' ', line).strip())
+        if not match:
+            continue
+        page_no, total = int(match.group('page')), int(match.group('total'))
+        if not 1 <= page_no <= total or total < 2:
+            continue
+        dates = _dates(match.group('date'))
+        if len(dates) != 1 or not dates[0][3]:
+            continue
+        candidates.setdefault(dates[0][0], set()).add(page_no)
+    if len(candidates) > 1:
+        raise ReviewNeeded('Conflicting statement dates in numbered page headers')
+    if not candidates:
+        raise ReviewNeeded('No repeated dated statement page headers found')
+    dt, pages = next(iter(candidates.items()))
+    if len(pages) < 2:
+        raise ReviewNeeded('Statement page date appears on only one numbered page')
+    return PeriodChoice(dt.year, dt.month,
+                        f'REPEATED STATEMENT PAGE HEADER: {dt.isoformat()} on {len(pages)} pages',
+                        dt.day, dt)
+
 
 
 def explicit_date_range(text: str):
@@ -346,9 +396,13 @@ def extract_cc_period(raw_text: str) -> PeriodChoice:
                 return extract_labeled_date(raw_text,
                     (r'statement\s+closing\s+date',r'closing\s+date',r'statement\s+date'),
                     'Credit card closing')
-            except ReviewNeeded:
-                pass
-        raise ReviewNeeded('CC Statement needs one unambiguous opening/closing billing period or labeled closing date')
+            except ReviewNeeded as exc:
+                if 'Conflicting' in str(exc):
+                    raise
+            # Secondary evidence: identical statement dates printed next to
+            # page numbers on 2+ distinct pages. Disclosures do not qualify.
+            return extract_repeated_statement_header_date(raw_text)
+        raise ReviewNeeded('CC Statement has multiple conflicting billing periods')
     start,end=next(iter(found));counts={}
     day=start
     while day<=end:
@@ -442,13 +496,35 @@ def extract_labeled_date(raw_text: str, labels: tuple[str,...], description: str
     return PeriodChoice(dt.year,dt.month,description.upper()+': '+found[0][1],dt.day,dt)
 
 
-def extract_invoice_period(raw_text: str) -> PeriodChoice:
+def extract_invoice_period(raw_text: str, *, prefer_billing: bool = False) -> PeriodChoice:
+    """For payroll invoices, Billing Date is authoritative over Due Date.
+
+    Ordinary invoices retain the v1.3 Invoice-Date-first policy. A due date
+    is never a fallback for filing.
+    """
+    invoice_labels = (r'invoice\s+date', r'date\s+of\s+invoice')
+    billing_labels = (r'billing\s+date', r'bill\s+date')
+    primary, secondary = ((billing_labels, 'Billing'), (invoice_labels, 'Invoice')) if prefer_billing else (
+                          (invoice_labels, 'Invoice'), (billing_labels, 'Billing'))
     try:
-        return extract_labeled_date(raw_text,(r'invoice\s+date',r'date\s+of\s+invoice'), 'Invoice')
+        return extract_labeled_date(raw_text, primary[0], primary[1])
     except ReviewNeeded as error:
         if 'Conflicting' in str(error):
             raise
-    return extract_labeled_date(raw_text,(r'billing\s+date',r'bill\s+date'), 'Billing')
+    return extract_labeled_date(raw_text, secondary[0], secondary[1])
+
+
+def is_payroll_invoice_layout(raw_text: str) -> bool:
+    """Identify payroll invoice *content* even if the Brain says Payroll report.
+
+    The header must contain both an invoice indicator and a Billing Date;
+    an ordinary payroll report mentioning an invoice deep in its details
+    must not switch away from its Pay Date policy.
+    """
+    header = '\n'.join(line for line in raw_text.splitlines() if line.strip())[:2400]
+    return bool(re.search(r'(?i)(?:\b(?:benefit[_\s-]*invoice|invoice\s*(?:number|no\.?|#))\b|\binvoice\b)',
+                          header) and
+                re.search(r'(?i)\bbilling\s+date\b', header))
 
 
 def extract_payroll_allocation_period(raw_text: str) -> PeriodChoice:
@@ -477,7 +553,14 @@ def extract_bank_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
         return extract_labeled_date(raw_text,
             (r'statement\s+date',r'statement\s+closing\s+date',r'closing\s+date',
              r'as\s+of\s+date'), 'Statement closing')
-    except ReviewNeeded:
+    except ReviewNeeded as exc:
+        if 'Conflicting' in str(exc):
+            raise
+    try:
+        return extract_repeated_statement_header_date(raw_text)
+    except ReviewNeeded as exc:
+        if 'Conflicting' in str(exc):
+            raise
         raise ReviewNeeded(original_message) from None
 
 def extract_document_period(raw_text: str, document_type: str,
@@ -490,8 +573,13 @@ def extract_document_period(raw_text: str, document_type: str,
     if category in {'transfer letter', 'transfer letters', 'schwab letter'}:
         return extract_letter_date(raw_text)
     if 'invoice' in category:
-        return extract_invoice_period(raw_text)
+        return extract_invoice_period(raw_text, prefer_billing=('payroll' in category))
     if 'payroll' in category and any(v in category for v in ('allocation', 'register', 'report')):
+        # Some benefit/payroll invoice workbooks are classified as Payroll
+        # report in SorterTbl. Prefer the labeled Billing Date *only* when
+        # the header actually has the structure of an invoice.
+        if is_payroll_invoice_layout(raw_text):
+            return extract_invoice_period(raw_text, prefer_billing=True)
         try:
             return extract_payroll_allocation_period(raw_text)
         except ReviewNeeded as err:
