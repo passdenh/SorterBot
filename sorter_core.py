@@ -1,4 +1,4 @@
-"""Sorter Bot v1.2 — conservative, offline-first sorting engine.
+"""Sorter Bot v1.3 — conservative, offline-first sorting engine.
 
 All client documents remain on the computer running this code. No network calls.
 """
@@ -657,6 +657,57 @@ def assess_rule(rule: Rule, extension: str, raw_text: str,
                           auto_eligible, suggestable)
 
 
+def identification_diagnostics(rules: list[Rule], extension: str, raw_text: str,
+                               aliases: dict[str, list[str]]) -> list[str]:
+    """Local read-only reasoning, including early rejections invisible in previews.
+
+    This is informational only and NEVER affects matching or moves. Preserve
+    the 4-character minimum for identifiers; users can configure an explicit
+    longer phrase such as 'Company Code 019' rather than weakening the matcher.
+    """
+    assessments = [a for rule in rules if (a := assess_rule(rule, extension, raw_text, aliases))
+                   and a.suggestable]
+    assessments.sort(key=lambda a: a.priority, reverse=True)
+    lines = ['Evidence for matching Brain rules (local inspection; no external upload):', '']
+    for a in assessments[:35]:
+        lines.extend([f'{a.rule.rule_row} | {a.rule.client} | {a.rule.document_type}',
+                      f'  {a.evidence}',
+                      f'  Eligible for automatic identification: {"yes" if a.auto_eligible else "no"}', ''])
+    if len(assessments) > 35:
+        lines.append(f'{len(assessments)-35} more candidate rules omitted')
+    if not assessments:
+        lines.append('No matching or suggestable Brain rules passed eligibility checks.')
+    exclusions = []
+    for rule in rules:
+        if not file_type_compatible(rule.file_type, extension):
+            # Check relevance without letting a file-type-mismatched rule sort.
+            simulated = assess_rule(replace(rule, file_type=''), extension, raw_text, aliases)
+            if simulated and (simulated.suggestable or len(simulated.matched) >= 2):
+                exclusions.append(f'{rule.rule_row} | {rule.client} | {rule.document_type}: '
+                                  f'EXCLUDED: Brain File Type {rule.file_type!r} does not accept {extension}. '
+                                  +simulated.evidence)
+            continue
+        if 'reconcil' in normalize(rule.document_type) and not reconciliation_heading_present(raw_text):
+            simulated = assess_rule(replace(rule, document_type='Other document'), extension, raw_text, aliases)
+            if simulated and simulated.suggestable:
+                exclusions.append(f'{rule.rule_row} | {rule.client} | {rule.document_type}: '
+                                  'EXCLUDED: reconciliation heading absent')
+            continue
+        if rule.identifier and len(compact(rule.identifier)) < 4:
+            # Show only potentially relevant cases, not every short number in Brain.
+            simulated = assess_rule(rule, extension, raw_text, aliases)
+            if simulated and simulated.matched:
+                exclusions.append(f'{rule.rule_row} | {rule.client} | {rule.document_type}: '
+                                  'IDENTIFIER TOO SHORT (minimum 4 characters). '
+                                  'Enter a longer exact phrase from the document, '
+                                  'such as Company Code 019; digits and letters must match.')
+    if exclusions:
+        lines.extend(['', 'Early exclusions / configuration clues:', *exclusions[:25]])
+        if len(exclusions) > 25:
+            lines.append(f'{len(exclusions)-25} additional exclusions omitted')
+    return lines
+
+
 def evaluate_rule(rule: Rule, extension: str, raw_text: str,
                   aliases: dict[str, list[str]]) -> tuple[bool, str]:
     """Backward-compatible helper: only identify automatic matches."""
@@ -943,7 +994,10 @@ def preview(settings: dict, trust_mode: bool = False, today: date | None = None)
                             auto=[dominant]
                         else:
                             item.reason='Ambiguous: multiple qualifying Brain rules: '+', '.join(a.rule.rule_row for a in auto)
-                    elif len(auto)==1:
+                    # The disambiguation above may reduce several qualifying
+                    # rules to ONE. Selection must happen *after* that step:
+                    # an elif here previously skipped the winning rule entirely.
+                    if len(auto)==1:
                         chosen,is_auto=auto[0],True
                     elif not item.reason:
                         possible=[a for a in assessments if a.suggestable]

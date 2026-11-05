@@ -84,6 +84,33 @@ def fiscal_start(value: object) -> int:
     raise ValueError(f'Fiscal Start Month must be 1–12 or a month name, not {value!r}')
 
 
+# Shared-month statement periods occur on brokerage statements, e.g.
+# 'October 1-31, 2026' or 'Oct 1 through Oct 31, 2026'.  These are
+# genuine two-date ranges, NOT single standalone dates.
+_SHARED_MONTH_RANGE = re.compile(
+    rf'(?<![A-Za-z])(?P<first>{MONTH_LOOKUP})\.?\s+'
+    rf'(?P<start>\d{{1,2}})(?:st|nd|rd|th)?\s*(?:-|–|—|through|thru|to)\s*'
+    rf'(?:(?P<second>{MONTH_LOOKUP})\.?\s+)?'
+    rf'(?P<end>\d{{1,2}})(?:st|nd|rd|th)?\s*,?\s*'
+    rf'(?P<year>(?:19|20)\d{{2}})\b', re.IGNORECASE)
+
+
+def shared_month_range(fragment: str) -> tuple[date, date] | None:
+    m = _SHARED_MONTH_RANGE.search(fragment)
+    if not m:
+        return None
+    try:
+        y = int(m.group('year'))
+        a = MONTH_NAMES[m.group('first').lower()]
+        b = MONTH_NAMES[(m.group('second') or m.group('first')).lower()]
+        start, end = date(y, a, int(m.group('start'))), date(y, b, int(m.group('end')))
+    except (ValueError, KeyError):
+        return None
+    if end < start or (end - start).days > 65:
+        return None
+    return start, end
+
+
 def _dates(fragment: str) -> list[tuple[date, int, int, bool]]:
     matches = []
     for m in DATE_PATTERN.finditer(fragment):
@@ -123,6 +150,9 @@ def _dates(fragment: str) -> list[tuple[date, int, int, bool]]:
 
 
 def _pick_from_line(fragment: str) -> tuple[date, bool] | None:
+    shared = shared_month_range(fragment)
+    if shared:
+        return shared[1], True
     values = _dates(fragment)
     if not values:
         return None
@@ -151,7 +181,7 @@ def extract_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
             if not m:
                 continue
             fragment=line[m.end():].lstrip(' :–—-')
-            if not _dates(fragment) and i+1<len(lines):
+            if not _dates(fragment) and not shared_month_range(fragment) and i+1<len(lines):
                 fragment=lines[i+1]
             chosen=_pick_from_line(fragment)
             if chosen:
@@ -164,9 +194,20 @@ def extract_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
         unique={p for p,_,_ in ranges}
         top=any(i<18 for _,i,_ in ranges)
         context=bool(re.search(r'(?i)\b(?:statement|payroll\s+journal)\b', raw_text[:1600]))
-        if len(unique)==1 and (len(ranges)>=2 or top and context):
+        # HSBC-style bank exports can put the *only* unlabeled main period
+        # at line 25, followed by an OPENING BALANCE row on line 40.
+        # A unique header range near an opening balance is more reliable
+        # than an arbitrary early range in the transaction section.
+        account_context = bool(re.search(r'(?i)\b(?:bank|account|checking|savings|statement)\b',
+                                         ' '.join(lines[:22])))
+        header_balance_range = account_context and any(
+            i < 55 and any(re.search(r'(?i)\b(?:opening|beginning)\s+(?:account\s+)?balance\b', line2)
+                           for line2 in lines[i+1:i+24])
+            for _,i,_ in ranges)
+        if len(unique)==1 and (len(ranges)>=2 or top and context or header_balance_range):
             start,end=next(iter(unique))
-            return PeriodChoice(end.year,end.month,'CONSISTENT DATE RANGE: '+ranges[0][2],end.day)
+            basis = 'STATEMENT HEADER RANGE' if header_balance_range else 'CONSISTENT DATE RANGE'
+            return PeriodChoice(end.year,end.month,basis+': '+ranges[0][2],end.day)
     if not choices:
         raise ReviewNeeded('No unambiguous statement/reporting period date found inside document')
     max_rank=max(v[0] for v in choices)
@@ -217,6 +258,9 @@ NEGATIVE_DATE_CONTEXT = re.compile(r'(?i)\b(?:interest\s+(?:earned|accrued|perio
 
 
 def explicit_date_range(text: str):
+    shared = shared_month_range(text)
+    if shared:
+        return shared
     dates = [(d, start, end, full) for d, start, end, full in _dates(text)]
     if len(dates) != 2 or not all(x[3] for x in dates):
         return None
@@ -230,11 +274,20 @@ def explicit_date_range(text: str):
 
 
 def date_diagnostics(text: str, document_type: str = '') -> list[str]:
-    """Show short date-bearing excerpts locally; do not write them to reports."""
+    """Show local date candidates AND the authoritative selection decision."""
     lines=[]
+    if document_type:
+        try:
+            selected = extract_document_period(text, document_type)
+            lines.append(f'SELECTED REPORTING PERIOD: {selected.iso}; '
+                         f'exact report date: {selected.actual_date_iso or "not verified"}')
+            lines.append('Selection evidence: ' + selected.evidence[:170])
+        except ReviewNeeded as exc:
+            lines.append('NOT SELECTED: ' + str(exc))
+        lines.append('')
     for idx, raw in enumerate(text.splitlines()):
         line=re.sub(r'\s+', ' ', raw).strip()
-        if _dates(line):
+        if _dates(line) or shared_month_range(line):
             tag = ('comparison/other' if NEGATIVE_DATE_CONTEXT.search(line) else
                    'date range' if explicit_date_range(line) else 'date candidate')
             lines.append(f'Line {idx+1} [{tag}]: {line[:155]}')
@@ -483,6 +536,8 @@ def safe_previous_month_inference(raw_text: str, today: date) -> PeriodChoice:
         # An explicit range can begin in the preceding month. Only its end
         # establishes a contradiction, not the opening day.
         pair = explicit_date_range(tail)
+        if pair is None and i+1 < len(lines) and not NEGATIVE_DATE_CONTEXT.search(lines[i+1]):
+            pair = explicit_date_range(lines[i+1])
         if pair:
             found = [pair[1]]
         if found and any((d.year, d.month) != target for d in found):

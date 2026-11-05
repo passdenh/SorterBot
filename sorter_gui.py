@@ -1,4 +1,4 @@
-"""Sorter Bot v1.2: desktop GUI, editable routing brain and reviewed corrections."""
+"""Sorter Bot v1.3: desktop GUI, editable routing brain and reviewed corrections."""
 import json
 import os
 import subprocess
@@ -744,24 +744,11 @@ class SorterApp(tk.Tk):
     def inspect_identification(self, item, owner=None):
         """Read-only on-device evidence behind competing Brain rule assessments."""
         try:
-            from sorter_core import extract_document, read_rules, assess_rule, normalize
+            from sorter_core import extract_document, read_rules, normalize, identification_diagnostics
             raw = extract_document(Path(item.source_path), enable_ocr=bool(self.enable_ocr.get()))
             rules, _ = read_rules(Path(self.plan.brain_path))
             aliases = {normalize(k): v for k,v in self.data.get('document_type_aliases', {}).items()}
-            assessments = [a for rule in rules
-                           if (a := assess_rule(rule, Path(item.source_path).suffix.lower(), raw, aliases))
-                           and a.suggestable]
-            assessments.sort(key=lambda a: a.priority, reverse=True)
-            if not assessments:
-                lines=['No qualifying Brain rules. File extension or required reconciliation heading may not match.']
-            else:
-                lines=['Evidence for matching Brain rules (local inspection; no external upload):', '']
-                for a in assessments[:35]:
-                    lines.extend([f'{a.rule.rule_row} | {a.rule.client} | {a.rule.document_type}',
-                                  f'  {a.evidence}',
-                                  f'  Eligible for automatic identification: {"yes" if a.auto_eligible else "no"}', ''])
-                if len(assessments)>35:
-                    lines.append(f'{len(assessments)-35} more candidate rules omitted')
+            lines = identification_diagnostics(rules, Path(item.source_path).suffix.lower(), raw, aliases)
             dialog=tk.Toplevel(owner or self)
             dialog.title('Local identification diagnostics — '+item.source_filename)
             dialog.geometry('940x560')
