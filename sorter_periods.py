@@ -212,7 +212,7 @@ def select_month_folder(base: Path, year_name: str, month: int, default_style: s
 
 NEGATIVE_DATE_CONTEXT = re.compile(r'(?i)\b(?:interest\s+(?:earned|accrued|period)|'
                                    r'prior\s+period|previous\s+period|comparison|service\s+fee|'
-                                   r'payment\s+due|due\s+date|run\s+date)\b')
+                                   r'payment\s+due|due\s+date|run\s+date|reconciled\s+on)\b')
 
 
 def explicit_date_range(text: str):
@@ -287,7 +287,14 @@ def extract_cc_period(raw_text: str) -> PeriodChoice:
         if pair is not None:
             found.add(pair)
     if len(found)!=1:
-        raise ReviewNeeded('CC Statement needs one unambiguous opening/closing billing period')
+        if not found:
+            try:
+                return extract_labeled_date(raw_text,
+                    (r'statement\s+closing\s+date',r'closing\s+date',r'statement\s+date'),
+                    'Credit card closing')
+            except ReviewNeeded:
+                pass
+        raise ReviewNeeded('CC Statement needs one unambiguous opening/closing billing period or labeled closing date')
     start,end=next(iter(found));counts={}
     day=start
     while day<=end:
@@ -301,11 +308,123 @@ def extract_cc_period(raw_text: str) -> PeriodChoice:
     return PeriodChoice(y,m,f'CC BILLING PERIOD: {start} through {end}',end.day,end)
 
 
+
+# A reconciliation may contain both the intended period-end and an unrelated
+# later date on which the bookkeeper completed reconciliation. Only the
+# accounting period determines routing and filename.
+RECON_HEADING = re.compile(r'(?i)\b(?:reconciliation\s+report|account\s+reconciliation|bank\s+reconciliation|reconciliation\s+summary)\b')
+RECON_PERIOD_LABEL = re.compile(r'(?i)\b(?:period\s+(?:ending|ended|end)|statement\s+(?:ending|end)|as\s+of)\b\s*(?:date\s*)?[:#-]?')
+RECON_COMPLETION_LABEL = re.compile(r'(?i)\b(?:reconciled\s+on|reconciliation\s+(?:completed|performed|run)\s+(?:on|date)|date\s+reconciled)\b')
+
+
+def reconciliation_heading_present(raw_text: str) -> bool:
+    # Only headings in the first portion count: an unrelated note in the body
+    # of an account statement must not establish its document type.
+    first = '\n'.join(x for x in raw_text.splitlines() if x.strip())[:2200]
+    return bool(RECON_HEADING.search(first))
+
+
+def extract_reconciliation_period(raw_text: str) -> PeriodChoice:
+    """Account / period-ending evidence only; never the 'reconciled on' date."""
+    if not reconciliation_heading_present(raw_text):
+        raise ReviewNeeded('Reconciliation heading absent; verify document type')
+    lines=[re.sub(r'\s+',' ',x).strip() for x in raw_text.splitlines() if x.strip()]
+    candidates=[]
+    # Document headers can put account name on one line, period ending on
+    # the next. Search a generous initial section, but reject conflicts.
+    for i,line in enumerate(lines[:70]):
+        if RECON_COMPLETION_LABEL.search(line) or NEGATIVE_DATE_CONTEXT.search(line):
+            continue
+        m=RECON_PERIOD_LABEL.search(line)
+        if not m:
+            continue
+        fragment=line[m.end():]
+        if not _dates(fragment) and i+1<len(lines) and not RECON_COMPLETION_LABEL.search(lines[i+1]):
+            fragment=lines[i+1]
+        vals=_dates(fragment)
+        if len(vals)==1 and vals[0][3]:
+            candidates.append((vals[0][0],line[:160]))
+        elif len(vals)==2 and explicit_date_range(fragment):
+            candidates.append((vals[-1][0],line[:160]))
+    unique={d for d,_ in candidates}
+    if len(unique)>1:
+        raise ReviewNeeded('Conflicting reconciliation period-ending dates; review required')
+    if not unique:
+        raise ReviewNeeded('Reconciliation period ending date not found near account heading')
+    dt=next(iter(unique))
+    return PeriodChoice(dt.year,dt.month,'RECONCILIATION PERIOD END: '+candidates[0][1],dt.day,dt)
+
+
+def extract_labeled_date(raw_text: str, labels: tuple[str,...], description: str) -> PeriodChoice:
+    """Single explicit document-date label; never pick an unlabeled due date."""
+    lines=[re.sub(r'\s+',' ',x).strip() for x in raw_text.splitlines() if x.strip()]
+    pattern=re.compile(r'(?i)\b(?:'+ '|'.join(labels) +r')\b\s*[:#-]?')
+    found=[]
+    for i,line in enumerate(lines):
+        if NEGATIVE_DATE_CONTEXT.search(line):
+            continue
+        m=pattern.search(line)
+        if not m:
+            continue
+        fragment=line[m.end():]
+        if not _dates(fragment) and i+1<len(lines) and not NEGATIVE_DATE_CONTEXT.search(lines[i+1]):
+            fragment=lines[i+1]
+        dates=[d for d,_,_,full in _dates(fragment) if full]
+        if len(dates)==1:
+            found.append((dates[0],line[:140]))
+    if len({v for v,_ in found})>1:
+        raise ReviewNeeded('Conflicting '+description.lower()+' dates; review required')
+    if not found:
+        raise ReviewNeeded(description+' date not found in document')
+    dt=found[0][0]
+    return PeriodChoice(dt.year,dt.month,description.upper()+': '+found[0][1],dt.day,dt)
+
+
+def extract_invoice_period(raw_text: str) -> PeriodChoice:
+    return extract_labeled_date(raw_text,(r'invoice\s+date',r'date\s+of\s+invoice'), 'Invoice')
+
+
+def extract_payroll_allocation_period(raw_text: str) -> PeriodChoice:
+    return extract_labeled_date(raw_text,(r'pay\s+date',r'check\s+date',r'payment\s+date'),'Payroll pay')
+
+
+def extract_bank_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
+    """Keep existing period rules, then narrowly permit a labeled closing date.
+
+    Do not guess from downloaded filenames or an isolated payment due date.
+    """
+    try:
+        return extract_period(raw_text,custom_label)
+    except ReviewNeeded as original:
+        if custom_label or 'No unambiguous' not in str(original):
+            raise
+    try:
+        return extract_labeled_date(raw_text,
+            (r'statement\s+date',r'statement\s+closing\s+date',r'closing\s+date',
+             r'as\s+of\s+date'), 'Statement closing')
+    except ReviewNeeded:
+        raise original
+
 def extract_document_period(raw_text: str, document_type: str,
                             custom_label: str = '') -> PeriodChoice:
     category = re.sub(r'\s+', ' ', document_type.strip().casefold())
+    if 'reconcil' in category:
+        return extract_reconciliation_period(raw_text)
     if category in {'cc statement', 'credit card statement', 'credit card statements', 'cc statements'}:
         return extract_cc_period(raw_text)
     if category in {'transfer letter', 'transfer letters', 'schwab letter'}:
         return extract_letter_date(raw_text)
+    if 'invoice' in category:
+        return extract_invoice_period(raw_text)
+    if 'payroll' in category and any(v in category for v in ('allocation', 'register', 'report')):
+        try:
+            return extract_payroll_allocation_period(raw_text)
+        except ReviewNeeded as err:
+            if 'Conflicting' in str(err):
+                raise
+            return extract_period(raw_text,custom_label)
+    if category in {'cc statement', 'credit card statement', 'credit card statements', 'cc statements'}:
+        return extract_cc_period(raw_text)
+    if 'bank statement' in category or 'brokerage statement' in category:
+        return extract_bank_period(raw_text,custom_label)
     return extract_period(raw_text, custom_label)

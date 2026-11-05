@@ -1,4 +1,4 @@
-"""Sorter Bot v1.0 — conservative, offline-first sorting engine.
+"""Sorter Bot v1.1 — conservative, offline-first sorting engine.
 
 All client documents remain on the computer running this code. No network calls.
 """
@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from sorter_periods import ReviewNeeded, PeriodChoice, extract_period, fiscal_start, year_folder, select_month_folder
+from sorter_periods import ReviewNeeded, PeriodChoice, extract_period, fiscal_start, year_folder, select_month_folder, reconciliation_heading_present
 from sorter_routes import Route, read_routes, choose_route, norm as route_norm
 from sorter_tables import rows_from_workbook, locate
 
@@ -255,37 +255,60 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
         finally:
             pdf_logger.setLevel(previous_level)
         native = '\n'.join(texts)
-        # PyMuPDF natural drawing order often restores date labels in payroll PDFs.
-        # Evaluate it if the native reader is sparse OR lacks useful date context.
-        if len(normalize(native)) < 30 or not __import__('re').search(
-                r'(?i)\b(?:period\s+start|statement\s+period|billing\s+period)\b', native):
+        # Compare usable date context, not only extracted character count.
+        # Some PDFs have a long text layer whose dates are separated from
+        # their labels by a bad reading order.
+        def date_quality(value: str) -> int:
+            from sorter_periods import _dates, NEGATIVE_DATE_CONTEXT
+            patterns = re.compile(
+                r'(?i)\b(?:statement\s+period|billing\s+period|opening/closing\s+date|'
+                r'period\s+(?:start|end|ending)|statement\s+date|closing\s+date|'
+                r'pay\s+date|check\s+date|invoice\s+date|as\s+of\s+date)\b')
+            lines=[line.strip() for line in value.splitlines()[:260] if line.strip()]
+            score=0
+            for i,line in enumerate(lines):
+                if len(line)>300 or NEGATIVE_DATE_CONTEXT.search(line):
+                    continue  # merged columns are not reliable evidence
+                dates=_dates(line)
+                if dates:
+                    score+=min(2,len(dates))
+                if patterns.search(line):
+                    nearby=dates or (_dates(lines[i+1]) if i+1<len(lines) and len(lines[i+1])<200 else [])
+                    if nearby:
+                        score+=12
+            # A text layout with huge merged lines is usually visually sorted
+            # but unsuitable for interpreting dates or their labels.
+            if lines and sum(len(line)>300 for line in lines)/len(lines)>0.2:
+                score-=15
+            return score
+        if len(normalize(native)) < 30 or date_quality(native) < 9:
             try:
                 import pymupdf
                 with pymupdf.open(str(path)) as pdf:
                     if pdf.needs_pass and not pdf.authenticate(''):
                         raise ReviewNeeded('PDF requires a password; leave unsorted for review')
-                    text_parts = [page.get_text('text', sort=False) or ''
-                                  for page in list(pdf)[:max_pdf_pages]]
-                    alternative = '\n'.join(text_parts)
-                    useful = lambda t: len(re.findall(r'(?i)\b(?:period\s+start|statement\s+period|opening/closing|billing\s+period)\b', t))
-                    if (len(normalize(native)) < 30 or useful(alternative) > useful(native)) and len(normalize(alternative)) > 30:
-                        native = alternative
+                    page_list=list(pdf)[:max_pdf_pages]
+                    options=[native]
+                    for sorted_layout in (False,True):
+                        options.append('\n'.join(page.get_text('text',sort=sorted_layout) or ''
+                                                 for page in page_list))
+                    # Use highest usable-date quality. On ties, retain the
+                    # original reader, unless it has practically no text.
+                    native=max(options,key=lambda value:(date_quality(value),len(normalize(value)) >= 30))
                     if enable_ocr and len(normalize(native)) < 30:
                         ocr_parts = []
-                        for page in list(pdf)[:min(2, max_pdf_pages)]:
+                        for page in page_list[:min(2,max_pdf_pages)]:
                             try:
                                 ocr_page = page.get_textpage_ocr(language='eng', dpi=200, full=True)
                                 ocr_parts.append(page.get_text('text', textpage=ocr_page))
                             except Exception as exc:
                                 raise ReviewNeeded('Local OCR unavailable or failed; install approved Tesseract and language data') from exc
-                        ocr = '\n'.join(ocr_parts)
+                        ocr='\n'.join(ocr_parts)
                         if len(normalize(ocr)) > len(normalize(native)):
-                            native = ocr
+                            native=ocr
             except ReviewNeeded:
                 raise
             except ImportError:
-                # PyMuPDF is an installable dependency, but a missing alternative
-                # should not prevent processing a legible pypdf result.
                 pass
             except Exception as exc:
                 if pypdf_problem is not None and not native:
@@ -297,16 +320,29 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
             remaining = max_sheet_cells
             for ws in wb.worksheets:
                 texts.append(ws.title)
-                for row in ws.iter_rows(values_only=True):
+                headers = []
+                for row_index, row in enumerate(ws.iter_rows(values_only=True)):
                     rendered = []
-                    for v in row:
+                    cells = []
+                    for column_index, v in enumerate(row):
                         if remaining <= 0:
                             break
                         if v is not None:
-                            rendered.append(str(v))
+                            from datetime import date as _date, datetime as _datetime
+                            value = v.isoformat() if isinstance(v, (_datetime, _date)) else str(v)
+                            rendered.append(value)
+                            cells.append((column_index, value))
                         remaining -= 1
+                    if row_index == 0:
+                        headers = [str(v).strip() if v is not None else '' for v in row]
                     if rendered:
                         texts.append('  '.join(rendered))
+                        # Keep individual cell values and their column headers
+                        # intact for "Company Code" and "Selection Criteria".
+                        if row_index > 0:
+                            for column_index, value in cells[:24]:
+                                if column_index < len(headers) and headers[column_index]:
+                                    texts.append(headers[column_index] + ': ' + value)
                     if remaining <= 0:
                         break
                 if remaining <= 0:
@@ -323,14 +359,41 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
             remaining = max_sheet_cells
             for ws in book.sheets():
                 texts.append(ws.name)
+                headers=[]
                 for row_num in range(ws.nrows):
                     if remaining <= 0:
                         break
                     stop = min(ws.ncols, remaining)
-                    row = [str(ws.cell_value(row_num, c)) for c in range(stop)
-                           if ws.cell_value(row_num, c) not in ('', None)]
-                    if row:
-                        texts.append('  '.join(row))
+                    cells=[]
+                    for c in range(stop):
+                        cell=ws.cell(row_num,c) if hasattr(ws,'cell') else None
+                        if cell is None:
+                            v=ws.cell_value(row_num,c)
+                            if v in ('',None):
+                                continue
+                            cells.append((c,str(int(v)) if isinstance(v,float) and v.is_integer() else str(v)))
+                            continue
+                        if cell.ctype in (getattr(xlrd,'XL_CELL_EMPTY',0), getattr(xlrd,'XL_CELL_BLANK',6)):
+                            continue
+                        if cell.ctype==getattr(xlrd,'XL_CELL_DATE',3):
+                            try:
+                                value=xlrd.xldate_as_datetime(cell.value,book.datemode).date().isoformat()
+                            except ValueError:
+                                value=str(cell.value)
+                        elif cell.ctype==getattr(xlrd,'XL_CELL_NUMBER',2) and cell.value==int(cell.value):
+                            value=str(int(cell.value))  # Company code 12345, not 12345.0
+                        else:
+                            value=str(cell.value)
+                        if value.strip():
+                            cells.append((c,value))
+                    if row_num==0:
+                        headers=[str(ws.cell_value(0,c)).strip() for c in range(stop)]
+                    if cells:
+                        texts.append('  '.join(v for _,v in cells))
+                        if row_num>0:
+                            for c,value in cells[:24]:
+                                if c<len(headers) and headers[c]:
+                                    texts.append(headers[c]+': '+value)
                     remaining -= stop
                 if remaining <= 0:
                     break
@@ -448,6 +511,11 @@ def assess_rule(rule: Rule, extension: str, raw_text: str,
     not individually mandatory. We do not fuzzy-match account identifiers.
     """
     if not file_type_compatible(rule.file_type, extension):
+        return None
+    # Account names such as "American Express" are valid reconciliation
+    # identifiers but appear in unrelated statements. A reconciliation must
+    # first carry independent evidence of its DOCUMENT TYPE near the top.
+    if 'reconcil' in normalize(rule.document_type) and not reconciliation_heading_present(raw_text):
         return None
     normalized = normalize(raw_text)
     matched, missing = [], []

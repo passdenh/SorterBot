@@ -1,4 +1,4 @@
-"""Sorter Bot v1.0: desktop GUI, editable routing brain and reviewed corrections."""
+"""Sorter Bot v1.1: desktop GUI, editable routing brain and reviewed corrections."""
 import json
 import os
 import subprocess
@@ -571,6 +571,7 @@ class SorterApp(tk.Tk):
         ttk.Button(bar, text='Close', command=dialog.destroy).pack(side='right', padx=(8, 0))
         if item.status in ('REVIEW', 'READY'):
             ttk.Button(bar, text='Inspect Date Clues...', command=lambda: self.inspect_date_clues(item)).pack(side='left', padx=(0, 7))
+            ttk.Button(bar, text='Inspect Identification...', command=lambda: self.inspect_identification(item)).pack(side='left', padx=(0, 7))
             def show_correction():
                 dialog.destroy()
                 self.correct_selected()  # waits for the correction window to close
@@ -632,6 +633,38 @@ class SorterApp(tk.Tk):
             ttk.Button(pane, text='Close', command=dialog.destroy).pack(anchor='e', pady=8)
         except Exception as exc:
             messagebox.showerror('Date diagnostics unavailable', str(exc))
+
+    def inspect_identification(self, item):
+        """Read-only on-device evidence behind competing Brain rule assessments."""
+        try:
+            from sorter_core import extract_document, read_rules, assess_rule, normalize
+            raw = extract_document(Path(item.source_path), enable_ocr=bool(self.enable_ocr.get()))
+            rules, _ = read_rules(Path(self.plan.brain_path))
+            aliases = {normalize(k): v for k,v in self.data.get('document_type_aliases', {}).items()}
+            assessments = [a for rule in rules
+                           if (a := assess_rule(rule, Path(item.source_path).suffix.lower(), raw, aliases))
+                           and a.suggestable]
+            assessments.sort(key=lambda a: a.priority, reverse=True)
+            if not assessments:
+                lines=['No qualifying Brain rules. File extension or required reconciliation heading may not match.']
+            else:
+                lines=['Evidence for matching Brain rules (local inspection; no external upload):', '']
+                for a in assessments[:35]:
+                    lines.extend([f'{a.rule.rule_row} | {a.rule.client} | {a.rule.document_type}',
+                                  f'  {a.evidence}',
+                                  f'  Eligible for automatic identification: {"yes" if a.auto_eligible else "no"}', ''])
+                if len(assessments)>35:
+                    lines.append(f'{len(assessments)-35} more candidate rules omitted')
+            dialog=tk.Toplevel(self)
+            dialog.title('Local identification diagnostics — '+item.source_filename)
+            dialog.geometry('940x560')
+            pane=ttk.Frame(dialog,padding=12);pane.pack(fill='both',expand=True)
+            ttk.Label(pane,text='Read-only evidence. Does not change Brain or move files.').pack(anchor='w',pady=(0,8))
+            editor=tk.Text(pane,wrap='word',font=('Consolas',10));editor.pack(fill='both',expand=True)
+            editor.insert('1.0','\n'.join(lines));editor.configure(state='disabled')
+            ttk.Button(pane,text='Close',command=dialog.destroy).pack(anchor='e',pady=8)
+        except Exception as exc:
+            messagebox.showerror('Identification diagnostics unavailable',str(exc))
 
     def correct_selected(self):
         """A human chooses named categories; no manual paths can be entered here."""
