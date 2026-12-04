@@ -30,7 +30,7 @@ TABLES = {
 
 # v0.9: the File Type column is optional for old workbooks but read and
 # preserved whenever it exists in the user's SorterTbl.
-OPTIONAL_COLUMNS = {'SorterTbl': ('File Type', 'Additional Identifiers'), 'PathTbl': ()}
+OPTIONAL_COLUMNS = {'SorterTbl': ('File Type', 'Additional Identifiers', 'File Name Identifier'), 'PathTbl': ()}
 
 
 @dataclass
@@ -58,6 +58,9 @@ def locate(wb, table_name):
         if heading in found:
             raise ValueError(f'Duplicate table header {heading!r} in {table_name}')
         found[heading] = col
+    # Accept the common spelling 'Filename Identifier' for the optional file-name column.
+    if 'file name identifier' not in found and 'filename identifier' in found:
+        found['file name identifier'] = found['filename identifier']
     missing = [h for h in headers if canonical(h) not in found]
     if missing:
         raise ValueError(f'{table_name} missing columns: {", ".join(missing)}')
@@ -108,8 +111,11 @@ def save_table(grid: TableGrid, incoming: list[dict]) -> Path:
         # A legacy table lacking File Type must be upgraded in Excel before
         # users can set a nonblank value through the GUI.
         optional_missing = set(OPTIONAL_COLUMNS[name]) - set(columns)
-        if any(str(obj.get(h, '') or '').strip() for obj in incoming for h in optional_missing):
-            raise ValueError('Add the File Type column to SorterTbl in Excel before saving file-type rules.')
+        needed = sorted(h for h in optional_missing
+                        if any(str(obj.get(h, '') or '').strip() for obj in incoming))
+        if needed:
+            raise ValueError('Add the ' + ' and '.join(needed) + ' column(s) to SorterTbl in Excel '
+                             'before saving values for them here.')
         sanitized = []
         for obj in incoming:
             row = {h: str(obj.get(h, '') or '').strip() for h in columns}

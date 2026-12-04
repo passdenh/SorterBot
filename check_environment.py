@@ -27,6 +27,7 @@ def main():
         print('Request IT approval for the package installation if required.')
         return 1
     print('\nAll required Python packages import successfully. This does not prove OCR or Windows permissions work.')
+    print('To test whether scanned PDFs can be read (OCR), run check_ocr.bat.')
     return 0
 
 if __name__=='__main__':

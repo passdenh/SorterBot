@@ -174,7 +174,7 @@ def extract_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
     labels=[(6,re.compile(re.escape(custom_label), re.I))] if custom_label else PERIOD_LABELS
     choices=[]
     for i,line in enumerate(lines):
-        if NEGATIVE_DATE_CONTEXT.search(line):
+        if NEGATIVE_DATE_CONTEXT.search(line) or INTEREST_WINDOW.search(line):
             continue
         for priority,pat in labels:
             m=pat.search(line)
@@ -188,9 +188,12 @@ def extract_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
                 choices.append((priority, chosen[0], chosen[1], line[:140]))
             break
     if not choices and not custom_label:
-        ranges=[(pair,i,line[:140]) for i,line in enumerate(lines)
-                if not NEGATIVE_DATE_CONTEXT.search(line)
-                if (pair:=explicit_date_range(line))]
+        candidates=[(pair,i,line[:140]) for i,line in enumerate(lines)
+                    if not NEGATIVE_DATE_CONTEXT.search(line)
+                    if (pair:=explicit_date_range(line))]
+        # Ignore interest windows whenever any other range exists; if one is the ONLY range, keep the
+        # long-standing behaviour so statements that already dated correctly do not change.
+        ranges=[c for c in candidates if not INTEREST_WINDOW.search(lines[c[1]])] or candidates
         unique={p for p,_,_ in ranges}
         top=any(i<18 for _,i,_ in ranges)
         context=bool(re.search(r'(?i)\b(?:statement|payroll\s+journal)\b', raw_text[:1600]))
@@ -266,6 +269,9 @@ NEGATIVE_DATE_CONTEXT = re.compile(r'(?i)\b(?:interest\s+(?:earned|accrued|perio
                                    r'information\s+about\s+the\s+cost\s+of\s+(?:the|your)\s+credit\s+card\s+account|'
                                    r'credit\s+card\s+(?:cost|pricing|rate)\s+disclosure)\b')
 
+# An interest window ('Interest paid from 10/30/26 thru 11/29/26') is not the statement period.
+INTEREST_WINDOW = re.compile(r'(?i)\binterest\s+(?:paid|credited|posted)\s+(?:from|between|for\s+the\s+period)\b')
+
 # Repeated, page-numbered statement dates are reliable fallback evidence
 # when no primary statement period/closing date is available. A single
 # dated page header is *not* enough for an automatic decision.
@@ -339,6 +345,7 @@ def date_diagnostics(text: str, document_type: str = '') -> list[str]:
         line=re.sub(r'\s+', ' ', raw).strip()
         if _dates(line) or shared_month_range(line):
             tag = ('comparison/other' if NEGATIVE_DATE_CONTEXT.search(line) else
+                   'interest window (not the statement period)' if INTEREST_WINDOW.search(line) else
                    'date range' if explicit_date_range(line) else 'date candidate')
             lines.append(f'Line {idx+1} [{tag}]: {line[:155]}')
         if len(lines)>=45:
@@ -446,21 +453,26 @@ def extract_reconciliation_period(raw_text: str) -> PeriodChoice:
         m=RECON_PERIOD_LABEL.search(line)
         if not m:
             continue
+        # "Period Ending / Statement Ending" is the reconciliation's own label; "as of" is weaker evidence.
+        explicit=not re.match(r'(?i)as\s+of\b', m.group(0))
         fragment=line[m.end():]
         if not _dates(fragment) and i+1<len(lines) and not RECON_COMPLETION_LABEL.search(lines[i+1]):
             fragment=lines[i+1]
         vals=_dates(fragment)
         if len(vals)==1 and vals[0][3]:
-            candidates.append((vals[0][0],line[:160]))
+            candidates.append((vals[0][0],line[:160],explicit))
         elif len(vals)==2 and explicit_date_range(fragment):
-            candidates.append((vals[-1][0],line[:160]))
-    unique={d for d,_ in candidates}
+            candidates.append((vals[-1][0],line[:160],explicit))
+    # Register balances "as of" a later run date must not compete with an explicit Period Ending.
+    # They are used only when the document has no Period Ending label at all.
+    chosen=[c for c in candidates if c[2]] or candidates
+    unique={d for d,_,_ in chosen}
     if len(unique)>1:
         raise ReviewNeeded('Conflicting reconciliation period-ending dates; review required')
     if not unique:
         raise ReviewNeeded('Reconciliation period ending date not found near account heading')
     dt=next(iter(unique))
-    return PeriodChoice(dt.year,dt.month,'RECONCILIATION PERIOD END: '+candidates[0][1],dt.day,dt)
+    return PeriodChoice(dt.year,dt.month,'RECONCILIATION PERIOD END: '+chosen[0][1],dt.day,dt)
 
 
 def extract_labeled_date(raw_text: str, labels: tuple[str,...], description: str) -> PeriodChoice:
@@ -536,6 +548,53 @@ def extract_payroll_allocation_period(raw_text: str) -> PeriodChoice:
     return extract_labeled_date(raw_text,(r'p\s*/\s*e\s+date',r'period\s+end(?:ing)?\s+date'),'Payroll period ending')
 
 
+# v1.5.1: some bank statements (e.g. Pinnacle) print no period label at all. Their only period
+# clue is the opening and closing balance dates in the summary box:  "Balance 11/02/26" ... "Balance 11/30/26".
+BALANCE_DATE_LINE = re.compile(r'(?i)^balance\s+(?:as\s+of\s+)?(?P<date>\d{1,2}/\d{1,2}/(?:\d{4}|\d{2}))'
+                               r'\s*(?P<amount>\$?-?[\d,]+\.\d{2})?$')
+AMOUNT_ONLY = re.compile(r'^\$?-?[\d,]+\.\d{2}$')
+DAYS_IN_PERIOD = re.compile(r'(?i)\bdays\s+in\s+(?:statement\s+)?(?:period|cycle)\b\D{0,6}(\d{1,3})\b')
+
+
+def extract_balance_date_pair(raw_text: str) -> PeriodChoice:
+    """Opening/closing balance dates as the statement period, only when the document corroborates them.
+
+    Requires exactly two 'Balance <date>' lines, both in the summary at the top, in chronological order
+    and within 45 days, AND one independent confirmation: a 'Days in Period' figure that matches the span,
+    or the closing balance repeated beside the end date elsewhere (a daily-balance table). The later
+    date is the period end. Anything murkier is left for review.
+    """
+    lines = [re.sub(r'\s+', ' ', x).strip() for x in raw_text.splitlines() if x.strip()]
+    found = []
+    for i, line in enumerate(lines):
+        match = BALANCE_DATE_LINE.match(line)
+        if not match:
+            continue
+        parsed = _dates(match.group('date'))
+        if len(parsed) != 1 or not parsed[0][3]:
+            continue
+        amount = match.group('amount') or (lines[i + 1] if i + 1 < len(lines) and AMOUNT_ONLY.match(lines[i + 1]) else '')
+        found.append((i, parsed[0][0], amount))
+    if len(found) != 2:
+        raise ReviewNeeded('No paired opening/closing balance dates found')
+    (first_i, start, _), (second_i, end, amount) = found
+    if max(first_i, second_i) >= 20:
+        raise ReviewNeeded('Balance dates are not in the statement summary')
+    span = (end - start).days
+    if not 0 < span <= 45:
+        raise ReviewNeeded('Balance dates do not form a single statement period')
+    days_ok = any(int(m.group(1)) in (span, span + 1) for line in lines if (m := DAYS_IN_PERIOD.search(line)))
+    end_mmdd, closing = f'{end.month:02d}/{end.day:02d}', amount.lstrip('$').strip()
+    closing_ok = bool(closing) and any(end_mmdd in line and closing in line
+                                       for j, line in enumerate(lines) if j not in (second_i, second_i + 1))
+    if not (days_ok or closing_ok):
+        raise ReviewNeeded('Paired balance dates found but not corroborated by the statement')
+    basis = 'Days in Period' if days_ok else 'closing balance repeated beside the end date'
+    return PeriodChoice(end.year, end.month,
+                        f'BALANCE DATE PAIR: Balance {start:%m/%d/%y} to Balance {end:%m/%d/%y} (confirmed by {basis})',
+                        end.day, end)
+
+
 def extract_bank_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
     """Keep existing period rules, then narrowly permit a labeled closing date.
 
@@ -561,6 +620,9 @@ def extract_bank_period(raw_text: str, custom_label: str = '') -> PeriodChoice:
     except ReviewNeeded as exc:
         if 'Conflicting' in str(exc):
             raise
+    try:
+        return extract_balance_date_pair(raw_text)
+    except ReviewNeeded:
         raise ReviewNeeded(original_message) from None
 
 def extract_document_period(raw_text: str, document_type: str,

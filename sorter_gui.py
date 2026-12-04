@@ -1,14 +1,16 @@
-"""Sorter Bot v1.3.1: desktop GUI, editable routing brain and reviewed corrections."""
+"""Sorter Bot v1.5.2: desktop GUI, editable routing brain and reviewed corrections."""
 import json
 import os
 import subprocess
 import sys
 import tkinter as tk
+from datetime import date, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from sorter_core import (APP_ROOT, approve_review_item, propose_correction, execute, load_settings,
-                         preview, reject_review_item, resolve_path, save_preview)
+from sorter_core import (APP_ROOT, approve_review_item, downloads_folder, last_run_for, propose_correction,
+                         execute, load_settings, preview, reject_review_item, resolve_path, save_preview,
+                         source_folder_for)
 from sorter_brain import COLUMNS, COLUMN_LABELS, load_brain_grid, read_last_sort, save_brain_grid
 from sorter_inspector import inspect_brain
 from sorter_routes import (read_routes, norm as route_norm, RULE_COLUMNS, RULE_LABELS, SEQUENCES)
@@ -70,6 +72,7 @@ class SorterApp(tk.Tk):
         self.build_last_sort_tab()
         self.build_routes_tab()
         self.build_settings_tab()
+        self.refresh_last_run_label()
         mainmenu = tk.Menu(self)
         settings_menu = tk.Menu(mainmenu, tearoff=False)
         settings_menu.add_command(label='Advanced Storage Settings...', command=self.advanced_settings)
@@ -93,6 +96,11 @@ class SorterApp(tk.Tk):
             ttk.Entry(pathframe, textvariable=var).grid(row=index, column=1, sticky='ew', padx=8)
             ttk.Button(pathframe, text='Browse...', command=lambda v=var, k=kind, ky=key: self.browse(v, k, ky)).grid(row=index, column=2)
         pathframe.columnconfigure(1, weight=1)
+        shortcuts = ttk.Frame(pathframe)
+        shortcuts.grid(row=1, column=3, sticky='w', padx=(8, 0))
+        ttk.Button(shortcuts, text='Use Downloads', command=self.use_downloads).pack(side='left')
+        ttk.Button(shortcuts, text='Use Brain folder', command=self.use_brain_folder).pack(side='left', padx=(6, 0))
+        self.build_filter_frame()
         self.month_style = tk.StringVar(value=self.data.get('default_month_style', '##-MMM'))
         actions = ttk.Frame(self.sort_tab)
         actions.pack(fill='x', pady=10)
@@ -139,11 +147,11 @@ class SorterApp(tk.Tk):
         self.brain_status = tk.StringVar(value='Click Reload from Excel to view rules.')
         ttk.Label(self.brain_tab, textvariable=self.brain_status, font=('Segoe UI', 10)).pack(anchor='w', pady=(0, 6))
         labels = tuple(COLUMN_LABELS[k] for k in COLUMNS)
-        sizes = (150, 150, 85, 165, 160, 170, 215, 190)
+        sizes = (150, 150, 85, 165, 160, 170, 215, 190, 170)
         self.brain_table = self.make_table(self.brain_tab, COLUMNS, labels, sizes)
         self.brain_table.bind('<Double-1>', lambda _: self.edit_selected())
         ttk.Label(self.brain_tab,
-                  text='File Type narrows matches. Optional Additional Identifiers accepts phrases separated by | or ;. Add that column inside SorterTbl in Excel before editing here.',
+                  text='File Type narrows matches. Optional Additional Identifiers accepts phrases separated by | or ;. Optional File Name Identifier is a code that appears in the FILE NAME (6+ characters; blank = the file name is ignored for that row). Add optional columns inside SorterTbl in Excel before editing them here.',
                   wraplength=1050, foreground='#555555').pack(anchor='w', pady=8)
 
     def inspect_brain_structure(self):
@@ -375,8 +383,12 @@ class SorterApp(tk.Tk):
                      state='readonly', width=18).pack(anchor='w', pady=(7, 0))
         ttk.Label(self.settings_tab, text='PDF reading', font=('Segoe UI', 11, 'bold')).pack(anchor='w', pady=(6, 6))
         self.enable_ocr = tk.BooleanVar(value=bool(self.data.get('enable_ocr', False)))
-        ttk.Checkbutton(self.settings_tab, text='Enable optional local OCR fallback (requires approved Tesseract setup)',
-                        variable=self.enable_ocr).pack(anchor='w', pady=(0, 10))
+        ocr_row = ttk.Frame(self.settings_tab)
+        ocr_row.pack(anchor='w', pady=(0, 10))
+        ttk.Checkbutton(ocr_row, text='Enable optional local OCR fallback (requires Tesseract English data)',
+                        variable=self.enable_ocr).pack(side='left')
+        ttk.Button(ocr_row, text='Check OCR on this computer...', command=self.check_ocr
+                   ).pack(side='left', padx=(12, 0))
         self.default_trust = tk.BooleanVar(value=bool(self.data.get('default_trust_mode', False)))
         ttk.Checkbutton(self.settings_tab, text='Default Trust Mode for Power Automate launches',
                         variable=self.default_trust).pack(anchor='w', pady=(0, 8))
@@ -507,6 +519,104 @@ class SorterApp(tk.Tk):
         frame.columnconfigure(0, weight=1)
         return tree
 
+    # ---- v1.4: choose which files in the folder get scanned ------------------
+    def build_filter_frame(self):
+        frame = ttk.LabelFrame(self.sort_tab, padding=10,
+                               text='Which files to scan (by the date each file was saved or created)')
+        frame.pack(fill='x', pady=(10, 0))
+        self.filter_mode = tk.StringVar(value=(self.data.get('date_filter_mode') or 'all'))
+        self.filter_since = tk.StringVar(value=self.data.get('date_filter_since', ''))
+        try:
+            lookback = int(self.data.get('first_run_lookback_days', 30))
+        except (TypeError, ValueError):
+            lookback = 30
+        self.filter_lookback = tk.IntVar(value=lookback)
+        self.ignore_unsupported = tk.BooleanVar(value=bool(self.data.get('ignore_unsupported_types', False)))
+        self.last_run_text = tk.StringVar(value='')
+
+        ttk.Radiobutton(frame, text='Every file in the folder', value='all', variable=self.filter_mode,
+                        command=self.filter_changed).grid(row=0, column=0, columnspan=3, sticky='w')
+
+        ttk.Radiobutton(frame, text='Only files newer than this date:', value='since_date',
+                        variable=self.filter_mode, command=self.filter_changed
+                        ).grid(row=1, column=0, sticky='w', pady=(6, 0))
+        since_row = ttk.Frame(frame)
+        since_row.grid(row=1, column=1, columnspan=2, sticky='w', padx=(8, 0), pady=(6, 0))
+        entry = ttk.Entry(since_row, textvariable=self.filter_since, width=12)
+        entry.pack(side='left')
+        entry.bind('<KeyRelease>', lambda _e: (self.filter_mode.set('since_date'), self.invalidate()))
+        for label, kwargs in (('7 days ago', {'days': 7}), ('30 days ago', {'days': 30}),
+                              ('Start of this month', {'month_offset': 0}),
+                              ('Start of last month', {'month_offset': 1})):
+            ttk.Button(since_row, text=label, command=lambda k=kwargs: self.set_since(**k)
+                       ).pack(side='left', padx=(6, 0))
+        ttk.Label(since_row, text='  (YYYY-MM-DD or MM/DD/YYYY)', foreground='#555555').pack(side='left')
+
+        ttk.Radiobutton(frame, text='Only files new since the last finalized sort', value='since_last_run',
+                        variable=self.filter_mode, command=self.filter_changed
+                        ).grid(row=2, column=0, sticky='w', pady=(6, 0))
+        ttk.Label(frame, textvariable=self.last_run_text, foreground='#555555'
+                  ).grid(row=2, column=1, columnspan=2, sticky='w', padx=(8, 0), pady=(6, 0))
+        lookback_row = ttk.Frame(frame)
+        lookback_row.grid(row=3, column=0, columnspan=3, sticky='w', padx=(24, 0))
+        ttk.Label(lookback_row, text='If no sort is recorded for this folder yet, look back').pack(side='left')
+        ttk.Spinbox(lookback_row, from_=1, to=365, width=5, textvariable=self.filter_lookback,
+                    command=self.invalidate).pack(side='left', padx=6)
+        ttk.Label(lookback_row, text='days').pack(side='left')
+
+        ttk.Checkbutton(frame, variable=self.ignore_unsupported, command=self.invalidate,
+                        text="Hide files the sorter can't read (installers, images, etc.). Recommended for Downloads."
+                        ).grid(row=4, column=0, columnspan=3, sticky='w', pady=(8, 0))
+
+    def set_since(self, days=None, month_offset=None):
+        today = date.today()
+        if days is not None:
+            chosen = today - timedelta(days=days)
+        else:
+            first = today.replace(day=1)
+            chosen = first if month_offset == 0 else (first - timedelta(days=1)).replace(day=1)
+        self.filter_since.set(chosen.isoformat())
+        self.filter_mode.set('since_date')
+        self.filter_changed()
+
+    def filter_changed(self):
+        self.invalidate()
+        self.refresh_last_run_label()
+
+    def refresh_last_run_label(self):
+        try:
+            last = last_run_for(source_folder_for(self.collect()))
+            text = (f'Last finalized sort of this folder: {last:%a %b %d, %Y %I:%M %p}' if last
+                    else 'No finalized sort recorded for this folder yet.')
+        except Exception:
+            text = '(Shown once the Brain and folder settings are valid.)'
+        self.last_run_text.set(text)
+
+    def use_downloads(self):
+        self.vars['source_override'].set(str(downloads_folder()))
+        self.filter_changed()
+
+    def use_brain_folder(self):
+        self.vars['source_override'].set('')
+        self.filter_changed()
+
+    def check_ocr(self):
+        from sorter_ocr import ocr_report
+        self.config(cursor='watch')
+        self.update_idletasks()
+        try:
+            _ok, lines = ocr_report()
+        finally:
+            self.config(cursor='')
+        win = tk.Toplevel(self)
+        win.title('OCR check')
+        win.geometry('820x480')
+        box = tk.Text(win, wrap='word', font=('Consolas', 10))
+        box.pack(fill='both', expand=True, padx=10, pady=10)
+        box.insert('1.0', '\n'.join(lines))
+        box.configure(state='disabled')
+        ttk.Button(win, text='Close', command=win.destroy).pack(pady=(0, 10))
+
     def tab_changed(self, _event=None):
         chosen = self.tabs.select()
         if chosen == str(self.brain_tab) and self.brain_grid is None:
@@ -547,6 +657,13 @@ class SorterApp(tk.Tk):
         d['payroll_numbered_suffixes_enabled'] = bool(self.payroll_suffixes.get())
         d['destination_root'] = self.approved_root.get().strip()
         d['enable_ocr'] = bool(self.enable_ocr.get())
+        d['date_filter_mode'] = self.filter_mode.get()
+        d['date_filter_since'] = self.filter_since.get().strip()
+        try:
+            d['first_run_lookback_days'] = max(1, int(self.filter_lookback.get()))
+        except (tk.TclError, ValueError):
+            d['first_run_lookback_days'] = 30
+        d['ignore_unsupported_types'] = bool(self.ignore_unsupported.get())
         return d
 
     def save(self):
@@ -561,16 +678,23 @@ class SorterApp(tk.Tk):
             return
         try:
             self.data = self.collect()
+            self.status_bar.set('Scanning documents... (big folders and scanned PDFs can take a minute)')
+            self.config(cursor='watch')
+            self.update_idletasks()
             self.plan = preview(self.data)
             self.clear_table(self.table)
             for i, it in enumerate(self.plan.items):
                 self.paint_item(i)
             self.update_counts()
             self.export_button.configure(state='normal')
-            self.status_bar.set('Read-only preview complete. Year/month folders will be created only upon approval.')
+            note = (self.plan.filter_note + ' ') if self.plan.filter_note else ''
+            self.status_bar.set('Read-only preview complete. ' + note
+                                + 'Year/month folders will be created only upon approval.')
         except Exception as exc:
             self.invalidate()
             messagebox.showerror('Preview failed', str(exc))
+        finally:
+            self.config(cursor='')
 
     def paint_item(self, index):
         """Keep Treeview rows mapped to Plan.items with stable numeric IDs."""
@@ -591,6 +715,13 @@ class SorterApp(tk.Tk):
         self.count.set(f'{len(self.plan.items)} files  |  {self.plan.rules_count} Brain rules  |  '
                        f'{c["READY"]} READY  |  {c["APPROVED"]} MANUALLY APPROVED  |  '
                        f'{c["REVIEW"]} REVIEW  |  {c["REJECTED"]} REJECTED  |  {c["ERROR"]} ERROR')
+        extra = ''
+        if self.plan.skipped_by_date:
+            extra += f'  |  {self.plan.skipped_by_date} older files skipped by date filter'
+        if self.plan.skipped_unsupported:
+            extra += f'  |  {self.plan.skipped_unsupported} unreadable-type files hidden'
+        if extra:
+            self.count.set(self.count.get() + extra)
         pending = c['READY'] + c['APPROVED'] + c['REJECTED']
         self.run_button.configure(state='normal' if pending else 'disabled')
 
@@ -748,7 +879,8 @@ class SorterApp(tk.Tk):
             raw = extract_document(Path(item.source_path), enable_ocr=bool(self.enable_ocr.get()))
             rules, _ = read_rules(Path(self.plan.brain_path))
             aliases = {normalize(k): v for k,v in self.data.get('document_type_aliases', {}).items()}
-            lines = identification_diagnostics(rules, Path(item.source_path).suffix.lower(), raw, aliases)
+            lines = identification_diagnostics(rules, Path(item.source_path).suffix.lower(), raw, aliases,
+                                               Path(item.source_path).name, Path(item.source_path))
             dialog=tk.Toplevel(owner or self)
             dialog.title('Local identification diagnostics — '+item.source_filename)
             dialog.geometry('940x560')
@@ -918,6 +1050,7 @@ class SorterApp(tk.Tk):
             self.invalidate()
             self.status_bar.set(f'Complete: {counts}. Report: {report.name}')
             self.refresh_history()
+            self.refresh_last_run_label()
             self.tabs.select(self.history_tab)
             messagebox.showinfo('Sort complete', f'{counts}\n\nView destinations on the Last Sort tab.\nReport:\n{report}')
         except Exception as exc:

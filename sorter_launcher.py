@@ -42,6 +42,8 @@ def run_trust_mode(config):
         'mode': 'TRUST', 'completed': datetime.now().astimezone().isoformat(timespec='seconds'),
         'total': len(plan.items), 'ready': sum(i.status == 'READY' for i in plan.items),
         'counts': counts, 'report': str(report_path), 'history': str(history_path),
+        'date_filter': plan.filter_note, 'skipped_by_date': plan.skipped_by_date,
+        'skipped_unsupported': plan.skipped_unsupported,
     }
     report_dir = resolve_path(APP_ROOT, config['reports_folder'])
     status_path = report_dir / 'LATEST_AUTOMATION_STATUS.json'

@@ -4,7 +4,7 @@ from pathlib import Path
 from sorter_tables import load_table, save_table, TableGrid
 
 COLUMNS = ('Client', 'Document Type', 'File Type', 'Institution/provider', 'Name on document',
-           'Account/Employer Identifier', 'Rename', 'Additional Identifiers')
+           'Account/Employer Identifier', 'Rename', 'Additional Identifiers', 'File Name Identifier')
 COLUMN_LABELS = {key: key for key in COLUMNS}
 BrainGrid = TableGrid
 

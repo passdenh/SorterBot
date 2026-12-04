@@ -1,30 +1,27 @@
-"""Sorter Bot v1.3.1 — conservative, offline-first sorting engine.
-
-All client documents remain on the computer running this code. No network calls.
-"""
 from __future__ import annotations
-
+ 
 import csv
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import unicodedata
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
 from typing import Optional
-
+ 
 from sorter_periods import ReviewNeeded, PeriodChoice, extract_period, fiscal_start, year_folder, select_month_folder, reconciliation_heading_present, safe_previous_month_inference, TRUST_INFERRED_PREFIX
 from sorter_routes import Route, read_routes, choose_route, norm as route_norm
 from sorter_tables import rows_from_workbook, locate
-
+ 
 from openpyxl import load_workbook
 from pypdf import PdfReader
-
+ 
 APP_ROOT = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False)
             else Path(__file__).resolve().parent)
 SUPPORTED_TYPES = {'.pdf', '.xlsx', '.xlsm', '.xls', '.csv', '.txt'}
@@ -39,8 +36,8 @@ CSV_COLUMNS = ['timestamp', 'run_id', 'status', 'source_filename', 'source_path'
                'target_path', 'client', 'document_type', 'document_period', 'document_date', 'period_evidence', 'year_folder', 'month_folder',
                'rule_row', 'path_sequence', 'match_evidence', 'reason', 'sha256', 'review_decision', 'original_review_reason', 'reviewed_by', 'reviewed_at', 'routing_source', 'manual_correction', 'review_notes',
                'original_client', 'original_document_type', 'original_period', 'original_target_path']
-
-
+ 
+ 
 @dataclass(frozen=True)
 class Rule:
     client: str
@@ -55,8 +52,9 @@ class Rule:
     fiscal_start_month: str = ''
     date_label: str = ''
     additional_identifiers: str = ''
-
-
+    file_name_identifier: str = ''
+ 
+ 
 @dataclass
 class Item:
     source_filename: str
@@ -95,8 +93,8 @@ class Item:
     auto_identified: bool = False  # internal: only strong matches qualify for automatic suffixes
     size: int = 0
     mtime_ns: int = 0
-
-
+ 
+ 
 @dataclass
 class Plan:
     brain_path: str
@@ -113,30 +111,34 @@ class Plan:
     allow_absolute_paths: bool = False
     month_style: str = '##-MMM'
     identification_rules: list[Rule] = field(default_factory=list)
-
-
+    scan_started: str = ''          # ISO time this scan began; becomes "last run" once finalized
+    filter_note: str = ''           # plain-English description of the active date filter
+    skipped_by_date: int = 0        # files left out because they were older than the cutoff
+    skipped_unsupported: int = 0    # files left out because the sorter cannot read the type
+ 
+ 
 def normalize(value: object) -> str:
     """Basic text normalization; does NOT fuzzily guess names/accounts."""
     text = unicodedata.normalize('NFKC', str(value or '')).casefold()
     return re.sub(r'[^a-z0-9]+', ' ', text).strip()
-
-
+ 
+ 
 def compact(value: object) -> str:
     return re.sub(r'[^a-z0-9]', '', unicodedata.normalize('NFKC', str(value or '')).casefold())
-
-
+ 
+ 
 def header_key(value: object) -> str:
     v = normalize(value)
     for key, aliases in HEADERS.items():
         if any(v == normalize(a) for a in aliases):
             return key
     return ''
-
-
+ 
+ 
 def clean(v: object) -> str:
     return str(v).strip() if v is not None else ''
-
-
+ 
+ 
 def parse_file_type(file_type: str) -> str:
     value = file_type.strip().casefold().lstrip('.')
     aliases = {'excel': 'excel', 'spreadsheet': 'excel', 'xls': 'excel',
@@ -144,15 +146,15 @@ def parse_file_type(file_type: str) -> str:
                'acrobat': 'pdf', 'adobe pdf': 'pdf', 'pdf document': 'pdf',
                'text': 'txt'}
     return aliases.get(value, value)
-
-
+ 
+ 
 def file_type_compatible(rule_file_type: str, extension: str) -> bool:
     configured = parse_file_type(rule_file_type)
     ext = extension.casefold().lstrip('.')
     return (not configured or configured == ext or
             (configured == 'excel' and ext in {'xlsx', 'xlsm', 'xls', 'csv'}))
-
-
+ 
+ 
 def read_named_source(workbook) -> str:
     """Read optional Source_Folder / source_file named Excel cell."""
     collections = [workbook.defined_names] + [ws.defined_names for ws in workbook.worksheets]
@@ -172,8 +174,8 @@ def read_named_source(workbook) -> str:
             if defined.attr_text and defined.attr_text.startswith('"'):
                 return defined.attr_text.strip('"')
     return ''
-
-
+ 
+ 
 def find_brain_sheet(workbook, sheet_hint: str = ''):
     """Compatibility helper for redacted structure inspection."""
     ws, _, (_, row, _, _), columns = locate(workbook, 'SorterTbl')
@@ -184,8 +186,8 @@ def find_brain_sheet(workbook, sheet_hint: str = ''):
         'file_type': 'File Type'
     }.items()}
     return ws, row, mapping
-
-
+ 
+ 
 def read_rules(brain: Path, sheet_hint: str = '') -> tuple[list[Rule], str]:
     """Read ONLY the named SorterTbl, independent of Excel column positions."""
     if not Path(brain).is_file():
@@ -204,19 +206,20 @@ def read_rules(brain: Path, sheet_hint: str = '') -> tuple[list[Rule], str]:
                 provider=row['Institution/provider'], name_on_document=row['Name on document'],
                 identifier=row['Account/Employer Identifier'], rename_prefix=row['Rename'],
                 pathway='', rule_row=f'Sorter Brain!{row["_excel_row"]}',
-                additional_identifiers=row.get('Additional Identifiers', '')))
+                additional_identifiers=row.get('Additional Identifiers', ''),
+                file_name_identifier=row.get('File Name Identifier', '')))
         if not rules:
             raise ValueError('SorterTbl has no usable identification rules')
         return rules, source
     finally:
         wb.close()
-
-
+ 
+ 
 def client_fiscal_starts(rules: list[Rule]) -> dict[str, int]:
     """Fiscal settings are exclusively managed by PathTbl in v0.8."""
     return {}
-
-
+ 
+ 
 # Titles, client codes, and billing dates frequently occupy merged or
 # irregular rows above the transaction table. Inspect the beginning of EVERY
 # sheet independently before the capped deep scan; otherwise the first large
@@ -225,8 +228,8 @@ SHEET_LABEL = re.compile(r'(?i)\b(?:company\s+(?:code|number|name)|'
                          r'employer\s+(?:code|number|name)|invoice\s+date|'
                          r'billing\s+date|pay\s+date|p\s*/\s*e\s+date|'
                          r'period\s+(?:ending|end)|statement\s+date)\b')
-
-
+ 
+ 
 def _spreadsheet_header_context(sheet_title: str, rows: list[list[str]]) -> list[str]:
     out = ['SHEET HEADER: ' + sheet_title]
     for row_number, values in enumerate(rows, start=1):
@@ -246,12 +249,12 @@ def _spreadsheet_header_context(sheet_title: str, rows: list[list[str]]) -> list
                     if index < len(next_row) and str(next_row[index]).strip():
                         out.append(value + ': ' + str(next_row[index]).strip())
     return out
-
-
+ 
+ 
 def extract_document(path: Path, max_pdf_pages: int = 12,
                      max_sheet_cells: int = 6000, enable_ocr: bool = False) -> str:
     """Local-only staged extraction; focus first page and avoid slow full-workbook scans.
-
+ 
     pypdf native extraction -> PyMuPDF alternative -> optional *local* OCR.
     Encrypted PDFs that cannot open with an empty password are held for review.
     OCR requires an approved Tesseract/tessdata setup; never sends data to cloud.
@@ -334,7 +337,8 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
                                 ocr_page = page.get_textpage_ocr(language='eng', dpi=200, full=True)
                                 ocr_parts.append(page.get_text('text', textpage=ocr_page))
                             except Exception as exc:
-                                raise ReviewNeeded('Local OCR unavailable or failed; install approved Tesseract and language data') from exc
+                                raise ReviewNeeded('Local OCR unavailable or failed; install approved Tesseract and language data, '
+                                                   'or open the PDF in Acrobat, run Recognize Text, and save it') from exc
                         ocr='\n'.join(ocr_parts)
                         if len(normalize(ocr)) > len(normalize(native)):
                             native=ocr
@@ -351,7 +355,8 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
         try:
             for ws in wb.worksheets:
                 top_rows = []
-                for row in ws.iter_rows(min_row=1,max_row=min(80,ws.max_row),max_col=min(70,ws.max_column),values_only=True):
+                # Some exporters (payroll systems) omit the sheet size, so read-only mode reports None.
+                for row in ws.iter_rows(min_row=1,max_row=min(80,ws.max_row or 80),max_col=min(70,ws.max_column or 70),values_only=True):
                     top_rows.append([v.isoformat() if hasattr(v, 'isoformat') else
                                      (str(int(v)) if isinstance(v,float) and v.is_integer() else
                                       str(v) if v is not None else '') for v in row])
@@ -470,33 +475,36 @@ def extract_document(path: Path, max_pdf_pages: int = 12,
     else:
         raise ReviewNeeded(f'Unsupported file type: {ext}')
     return '\n'.join(texts)
-
-
+ 
+ 
 def trust_rule_fingerprint(rule: Rule) -> str:
     """Fingerprint an exact Brain rule, not its movable Excel row number.
-
+ 
     Any material change to these fields requires fresh explicit approval.
     """
     fields = (rule.client, rule.document_type, rule.file_type, rule.provider,
               rule.name_on_document, rule.identifier, rule.additional_identifiers)
-    payload = json.dumps([normalize(value) for value in fields], ensure_ascii=True)
+    values = [normalize(value) for value in fields]
+    if rule.file_name_identifier:   # appended only when used, so existing approvals stay valid
+        values.append('file name identifier: ' + normalize(rule.file_name_identifier))
+    payload = json.dumps(values, ensure_ascii=True)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
-
-
+ 
+ 
 def is_statement_type(document_type: str) -> bool:
     key = normalize(document_type)
     return 'statement' in key and 'reconcil' not in key
-
-
+ 
+ 
 def approved_trust_inference(rule: Rule, settings: dict, trust_mode: bool) -> bool:
     approvals = settings.get('trust_previous_month_approved_rule_ids', [])
     return (trust_mode and is_statement_type(rule.document_type) and
             isinstance(approvals, list) and trust_rule_fingerprint(rule) in approvals)
-
-
+ 
+ 
 def choose_strongest_auto(candidates: list[RuleAssessment]) -> RuleAssessment | None:
     """Strict evidence superset wins only within one client/doc type.
-
+ 
     A missing name on one otherwise identical rule must not block the
     uniquely more specific rule; conflicting identities remain REVIEW.
     """
@@ -513,8 +521,8 @@ def choose_strongest_auto(candidates: list[RuleAssessment]) -> RuleAssessment | 
         if all(a is other or attrs > set(other.matched) for other in candidates):
             winners.append(a)
     return winners[0] if len(winners) == 1 else None
-
-
+ 
+ 
 def primary_identifier_in_header(raw_text: str, identifier: str,
                                  all_identifiers: list[str]) -> bool:
     """Only resolve multiple IDs when an explicitly labeled account in report
@@ -530,19 +538,19 @@ def primary_identifier_in_header(raw_text: str, identifier: str,
     present = {compact(value) for value in all_identifiers
                if any(contains_identifier(line, value) for line in labeled)}
     return present == {compact(identifier)}
-
-
+ 
+ 
 def contains_phrase(haystack_norm: str, needle: str) -> bool:
     v = normalize(needle)
     return bool(v) and f' {v} ' in f' {haystack_norm} '
-
-
+ 
+ 
 def literal_identifier_match(raw: str, identifier: str) -> bool:
     if len(compact(identifier)) < 4:
         return False
     return bool(re.search(r'(?<![A-Za-z0-9])'+re.escape(identifier.strip())+r'(?![A-Za-z0-9])',raw,re.I))
-
-
+ 
+ 
 def csv_primary_account_match(path: Path, assessments):
     """Disambiguate ONLY with a unique column-1 account plus column-2 name pair."""
     try:
@@ -560,11 +568,44 @@ def csv_primary_account_match(path: Path, assessments):
                 contains_phrase(normalize(row[1]),a.rule.name_on_document)):
                 winners.add(a.rule.rule_row)
     return next((a for a in assessments if a.rule.rule_row in winners),None) if len(winners)==1 else None
-
-
+ 
+ 
+def pdf_page_header_account(path: Path, candidates, header_lines: int = 3):
+    """Pick the statement's OWN account when several known IDs are printed.
+ 
+    Bank statements (Chase relationship accounts, etc.) repeat the primary
+    account number in every page header, while sibling accounts appear only in
+    fee/relationship tables. Exactly one candidate must appear in the first
+    few lines of at least two pages (or the only page) and no other candidate
+    may appear in any page header. Anything else stays in REVIEW.
+    """
+    try:
+        reader = PdfReader(str(path), strict=False)
+        if reader.is_encrypted and not reader.decrypt(''):
+            return None
+        heads = []
+        for page in reader.pages[:12]:
+            text = page.extract_text(extraction_mode='plain') or ''
+            heads.append('\n'.join([l for l in text.splitlines() if l.strip()][:header_lines]))
+    except Exception:
+        return None
+    if not heads:
+        return None
+    need = min(2, len(heads))
+    hits = {}
+    for a in candidates:
+        n = sum(contains_identifier(h, a.rule.identifier) for h in heads)
+        if n:
+            hits[a.rule.rule_row] = n
+    qualified = [row for row, n in hits.items() if n >= need]
+    if len(hits) == 1 and len(qualified) == 1:
+        return next((a for a in candidates if a.rule.rule_row == qualified[0]), None)
+    return None
+ 
+ 
 def contains_identifier(raw_text: str, identifier: str) -> bool:
     """Match an ID as complete contiguous tokens, never inside a longer number.
-
+ 
     Example: 1234 does NOT match 123456. ACC-123456 also matches ACC 123456.
     """
     expected = compact(identifier)
@@ -581,6 +622,183 @@ def contains_identifier(raw_text: str, identifier: str) -> bool:
                 if len(combined) >= len(expected):
                     break
     return False
+ 
+ 
+# --------------------------------------------------------------------------
+# v1.4.1: when several Brain account numbers appear, which is the statement's OWN?
+# A sibling account is typically printed only in transfer lines such as
+# "XFER TO : <other account>", which name the counterparty, not the statement.
+# --------------------------------------------------------------------------
+XFER_WORDS = {'xfer', 'x-fer', 'xfr', 'transfer', 'tfr', 'trf', 'trnsfr'}
+XFER_FILLER = {'to', 'from', 'fr', 'chk', 'checking', 'sav', 'savings', 'acct', 'account',
+               'a/c', 'no', 'number', 'ending', 'end', 'in', 'of'}
+
+
+def _ends_with_transfer_phrase(text: str) -> bool:
+    """True if text ends like 'XFER TO :' or 'Transfer from savings acct'.
+
+    Deliberately narrow: only transfer words plus a few filler words may sit
+    between the transfer word and the end, so 'TRANSFER FEE FOR ACCOUNT' is not
+    mistaken for a counterparty reference.
+    """
+    words = re.findall(r'[a-z0-9/]+(?:-[a-z0-9/]+)*', unicodedata.normalize('NFKC', text).casefold())
+    i, steps = len(words) - 1, 0
+    while i >= 0 and words[i] in XFER_FILLER and steps < 4:
+        i, steps = i - 1, steps + 1
+    return i >= 0 and words[i] in XFER_WORDS
+
+
+def identifier_contexts(raw_text: str, identifier: str) -> list[tuple[str, str]]:
+    """Every place the ID appears as complete tokens: (text before it on its line, previous non-blank line)."""
+    expected = compact(identifier)
+    if len(expected) < 4:
+        return []
+    found, previous = [], ''
+    for line in raw_text.splitlines():
+        text = unicodedata.normalize('NFKC', line).casefold()
+        spans = [(m.group(), m.start()) for m in re.finditer(r'[a-z0-9]+', text)]
+        for i in range(len(spans)):
+            combined = ''
+            for token, _start in spans[i:i + 7]:
+                combined += token
+                if combined == expected:
+                    found.append((text[:spans[i][1]], previous))
+                    break
+                if len(combined) >= len(expected):
+                    break
+        if text.strip():
+            previous = text
+    return found
+
+
+def account_roles(raw_text: str, assessments) -> dict[str, tuple[int, int]]:
+    """Per distinct identifier: (appearances as the account itself, appearances in transfer lines)."""
+    roles: dict[str, tuple[int, int]] = {}
+    for a in assessments:
+        key = compact(a.rule.identifier)
+        if not key or key in roles:
+            continue
+        own = transfer = 0
+        for before, previous in identifier_contexts(raw_text, a.rule.identifier):
+            dangling = not re.search(r'[a-z0-9]', before) and _ends_with_transfer_phrase(previous)
+            if _ends_with_transfer_phrase(before) or dangling:
+                transfer += 1
+            else:
+                own += 1
+        roles[key] = (own, transfer)
+    return roles
+
+
+def primary_account_by_context(raw_text: str, matched, eligible):
+    """The one eligible rule whose account number is the statement's own, else None.
+
+    Requires EXACTLY one identifier that appears outside transfer lines, and every
+    other matched identifier to appear only inside transfer lines. Anything less
+    clear (two accounts both printed as accounts, or no clear owner) stays in REVIEW.
+    """
+    if any(not a.rule.identifier for a in matched):
+        return None   # a file-name-only match is not decided by transfer lines
+    roles = account_roles(raw_text, matched)
+    owners = [key for key, (own, _transfer) in roles.items() if own > 0]
+    if len(owners) != 1:
+        return None
+    if any(transfer == 0 for key, (own, transfer) in roles.items() if key != owners[0]):
+        return None
+    picked = [a for a in eligible if compact(a.rule.identifier) == owners[0]]
+    return picked[0] if len(picked) == 1 else None
+
+
+# --------------------------------------------------------------------------
+# v1.5: optional "File Name Identifier" Brain column.
+# Some systems (payroll exports) put the only definite client code in the FILE NAME,
+# not in the cells. A row opts in by filling that column; blank means the file name
+# is ignored for that row, exactly as before.
+# --------------------------------------------------------------------------
+FILE_NAME_ID_MIN = 6   # file names are full of dates and counters, so require a distinctive code
+
+
+def file_name_identifier_matches(filename: str, identifier: str) -> bool:
+    """True when the code appears in the file name as complete tokens (ignores case, hyphens, spaces)."""
+    if len(compact(identifier)) < FILE_NAME_ID_MIN:
+        return False
+    return contains_identifier(filename or '', identifier)
+
+
+def rule_identity(rule: Rule) -> str:
+    """Key for 'which account/employer is this rule': document ID plus file-name ID."""
+    key = compact(rule.identifier)
+    if rule.file_name_identifier:
+        key += '|file:' + compact(rule.file_name_identifier)
+    return key
+
+
+ACCOUNT_LABEL = re.compile(r'(?i)^\s*(?:primary\s+)?(?:account\s*(?:number|no\.?|#)|acct\.?\s*(?:no\.?|#))\s*[:#]')
+PAGE_HEADER_BASIS = 'page header'
+
+
+def labeled_header_pages(path: Path, matched, window: int = 30):
+    """({identifier: pages whose top lines carry an 'Account Number:' label with it}, page count), or None."""
+    try:
+        reader = PdfReader(str(path), strict=False)
+        if reader.is_encrypted and not reader.decrypt(''):
+            return None
+        tops = []
+        for page in reader.pages[:12]:
+            text = page.extract_text(extraction_mode='plain') or ''
+            tops.append([l for l in text.splitlines() if l.strip()][:window])
+    except Exception:
+        return None
+    counts: dict[str, int] = {}
+    for a in matched:
+        key = compact(a.rule.identifier)
+        if key and key not in counts:
+            counts[key] = sum(any(ACCOUNT_LABEL.match(l) and contains_identifier(l, a.rule.identifier) for l in top)
+                              for top in tops)
+    return counts, len(tops)
+
+
+def pdf_labeled_header_account(path: Path, matched, eligible, window: int = 30):
+    """The one eligible rule whose number carries the page's 'Account Number:' label on most pages, else None.
+
+    Chase-style statements repeat 'Account Number: <this account>' near the top of every page, but junk lines
+    (barcode ids, page tags) can push it past the first few lines. A sibling account is printed only as a
+    section heading (for example 'ACCOUNT <other>' in service-charge detail), never as the page label.
+    Requires: the label on at least half the pages (minimum two); no other matched account on any page label.
+    """
+    if any(not a.rule.identifier for a in matched):
+        return None
+    result = labeled_header_pages(path, matched, window)
+    if result is None:
+        return None
+    counts, total = result
+    if total < 2:
+        return None
+    need = max(2, math.ceil(total / 2))
+    owners = [key for key, n in counts.items() if n >= need]
+    if len(owners) != 1 or any(n > 0 for key, n in counts.items() if key != owners[0]):
+        return None
+    picked = [a for a in eligible if compact(a.rule.identifier) == owners[0]]
+    return picked[0] if len(picked) == 1 else None
+
+
+def resolve_primary_pdf_account(path: Path, raw_text: str, matched, eligible):
+    """Which of several known account numbers is this PDF's own? Returns (assessment or None, basis text).
+
+    Evidence is tried from strongest to weakest and the first that is decisive wins:
+      1. a page header that names it (first lines of the pages);
+      2. the 'Account Number:' label near the top of most pages;
+      3. the other account numbers appear only inside transfer lines.
+    """
+    selected = pdf_page_header_account(path, eligible)
+    if selected:
+        return selected, PAGE_HEADER_BASIS
+    selected = pdf_labeled_header_account(path, matched, eligible)
+    if selected:
+        return selected, 'only this account number carries the "Account Number:" label on the page headers'
+    selected = primary_account_by_context(raw_text, matched, eligible)
+    if selected:
+        return selected, 'the other Brain account number(s) appear only in transfer lines'
+    return None, ''
 
 
 def document_type_matches(text_norm: str, doc_type: str, aliases: dict[str, list[str]]) -> bool:
@@ -588,8 +806,8 @@ def document_type_matches(text_norm: str, doc_type: str, aliases: dict[str, list
         return False  # categories required for safe auto-sort
     alternatives = [doc_type] + aliases.get(normalize(doc_type), [])
     return any(contains_phrase(text_norm, term) for term in alternatives)
-
-
+ 
+ 
 @dataclass(frozen=True)
 class RuleAssessment:
     """Evidence evaluation: file type is a prerequisite, not identity evidence."""
@@ -599,20 +817,21 @@ class RuleAssessment:
     identifier_matched: bool
     auto_eligible: bool
     suggestable: bool
-
+    id_label: str = 'identifier'
+ 
     @property
     def evidence(self) -> str:
-        return 'Matched: ' + (', '.join((('identifier',) if self.identifier_matched else ()) + self.matched) or 'none') + '; missing: ' + (', '.join(self.missing) or 'none')
-
+        return 'Matched: ' + (', '.join(((self.id_label,) if self.identifier_matched else ()) + self.matched) or 'none') + '; missing: ' + (', '.join(self.missing) or 'none')
+ 
     @property
     def priority(self) -> tuple[int, int]:
         return (int(self.identifier_matched), len(self.matched))
-
-
+ 
+ 
 def assess_rule(rule: Rule, extension: str, raw_text: str,
-                aliases: dict[str, list[str]]) -> RuleAssessment | None:
+                aliases: dict[str, list[str]], filename: str = '') -> RuleAssessment | None:
     """Account/employee ID + one INDEPENDENT attribute allows automatic sorting.
-
+ 
     File type merely narrows the search; it cannot serve as the second field.
     A blank or missing ID ALWAYS prevents automatic movement, even if every
     other attribute matches. Other configured attributes are corroborating,
@@ -628,7 +847,7 @@ def assess_rule(rule: Rule, extension: str, raw_text: str,
     normalized = normalize(raw_text)
     matched, missing = [], []
     # Do not count the same literal phrase twice under different Brain columns.
-    seen = {compact(rule.identifier)} if rule.identifier else set()
+    seen = {compact(v) for v in (rule.identifier, rule.file_name_identifier) if v}
     # Document Type is a classification OUTPUT, not text evidence required
     # to appear verbatim in statements or transaction reports.
     for field, value in (('name_on_document', rule.name_on_document),
@@ -645,30 +864,45 @@ def assess_rule(rule: Rule, extension: str, raw_text: str,
     extras=[t.strip() for t in re.split(r'[|;]',rule.additional_identifiers) if t.strip()]
     if extras and any(contains_phrase(normalized,term) for term in extras):
         matched.append('additional_identifiers')
-    id_matched = bool(rule.identifier) and contains_identifier(raw_text, rule.identifier)
-    if rule.identifier and not id_matched:
+    # A blank File Name Identifier means the file name is ignored for this rule.
+    document_ok = (not rule.identifier) or contains_identifier(raw_text, rule.identifier)
+    name_ok = (not rule.file_name_identifier) or file_name_identifier_matches(filename, rule.file_name_identifier)
+    id_configured = bool(rule.identifier or rule.file_name_identifier)
+    id_matched = id_configured and document_ok and name_ok
+    if rule.file_name_identifier and not name_ok:
+        missing.insert(0, 'file name identifier')
+    if rule.identifier and not document_ok:
         missing.insert(0, 'identifier')
-    elif not rule.identifier:
+    elif not id_configured:
         missing.insert(0, 'identifier (not configured in Brain)')
+    id_label = ('identifier + file name identifier' if rule.identifier and rule.file_name_identifier
+                else 'file name identifier' if rule.file_name_identifier else 'identifier')
     # An ID by itself is useful as a suggestion, but insufficient for AUTO.
     auto_eligible = id_matched and len(matched) >= 1
     suggestable = id_matched or len(matched) >= 2
     return RuleAssessment(rule, tuple(matched), tuple(missing), id_matched,
-                          auto_eligible, suggestable)
-
-
+                          auto_eligible, suggestable, id_label)
+ 
+ 
 def identification_diagnostics(rules: list[Rule], extension: str, raw_text: str,
-                               aliases: dict[str, list[str]]) -> list[str]:
+                               aliases: dict[str, list[str]], filename: str = '',
+                               path: Path | None = None) -> list[str]:
     """Local read-only reasoning, including early rejections invisible in previews.
-
+ 
     This is informational only and NEVER affects matching or moves. Preserve
     the 4-character minimum for identifiers; users can configure an explicit
     longer phrase such as 'Company Code 019' rather than weakening the matcher.
     """
-    assessments = [a for rule in rules if (a := assess_rule(rule, extension, raw_text, aliases))
+    assessments = [a for rule in rules if (a := assess_rule(rule, extension, raw_text, aliases, filename))
                    and a.suggestable]
     assessments.sort(key=lambda a: a.priority, reverse=True)
     lines = ['Evidence for matching Brain rules (local inspection; no external upload):', '']
+    if filename and any(r.file_name_identifier for r in rules):
+        lines += [f'File name (compared only by rows that fill in File Name Identifier): {filename}', '']
+    for rule in rules:
+        if rule.file_name_identifier and len(compact(rule.file_name_identifier)) < FILE_NAME_ID_MIN:
+            lines += [f'{rule.rule_row}: FILE NAME IDENTIFIER TOO SHORT (minimum {FILE_NAME_ID_MIN} characters); '
+                      'that row cannot match until it uses a longer code from the file name.', '']
     for a in assessments[:35]:
         lines.extend([f'{a.rule.rule_row} | {a.rule.client} | {a.rule.document_type}',
                       f'  {a.evidence}',
@@ -677,25 +911,50 @@ def identification_diagnostics(rules: list[Rule], extension: str, raw_text: str,
         lines.append(f'{len(assessments)-35} more candidate rules omitted')
     if not assessments:
         lines.append('No matching or suggestable Brain rules passed eligibility checks.')
+    every_match = [a for rule in rules if (a := assess_rule(rule, extension, raw_text, aliases, filename))
+                   and a.identifier_matched]
+    roles = account_roles(raw_text, every_match)
+    if len(roles) > 1:
+        by_key = {compact(a.rule.identifier): a for a in every_match}
+        lines.extend(['Several Brain account numbers appear in this document:'])
+        for key, (own, transfer) in roles.items():
+            a = by_key[key]
+            lines.append(f'  {a.rule.rule_row} (account ending {key[-4:]}): {own} as the account itself, '
+                         f'{transfer} inside transfer lines')
+        eligible = [a for a in every_match if a.auto_eligible]
+        if path is not None and str(extension).lower() == '.pdf':
+            pages = labeled_header_pages(Path(path), every_match)
+            if pages and any(pages[0].values()):
+                for key, n in pages[0].items():
+                    lines.append(f'  {by_key[key].rule.rule_row} (account ending {key[-4:]}): carried by the '
+                                 f'"Account Number:" page label on {n} of {pages[1]} pages')
+            winner, how = resolve_primary_pdf_account(Path(path), raw_text, every_match, eligible)
+        else:
+            winner = primary_account_by_context(raw_text, every_match, eligible)
+            how = 'the other Brain account number(s) appear only in transfer lines'
+        lines.append('  Result: ' + (f"{winner.rule.rule_row} is the statement's own account ({how})." if winner else
+                                     "could not tell which is the statement's own account; "
+                                     "a PDF stays in REVIEW unless its page headers name it."))
+        lines.append('')
     exclusions = []
     for rule in rules:
         if not file_type_compatible(rule.file_type, extension):
             # Check relevance without letting a file-type-mismatched rule sort.
-            simulated = assess_rule(replace(rule, file_type=''), extension, raw_text, aliases)
+            simulated = assess_rule(replace(rule, file_type=''), extension, raw_text, aliases, filename)
             if simulated and (simulated.suggestable or len(simulated.matched) >= 2):
                 exclusions.append(f'{rule.rule_row} | {rule.client} | {rule.document_type}: '
                                   f'EXCLUDED: Brain File Type {rule.file_type!r} does not accept {extension}. '
                                   +simulated.evidence)
             continue
         if 'reconcil' in normalize(rule.document_type) and not reconciliation_heading_present(raw_text):
-            simulated = assess_rule(replace(rule, document_type='Other document'), extension, raw_text, aliases)
+            simulated = assess_rule(replace(rule, document_type='Other document'), extension, raw_text, aliases, filename)
             if simulated and simulated.suggestable:
                 exclusions.append(f'{rule.rule_row} | {rule.client} | {rule.document_type}: '
                                   'EXCLUDED: reconciliation heading absent')
             continue
         if rule.identifier and len(compact(rule.identifier)) < 4:
             # Show only potentially relevant cases, not every short number in Brain.
-            simulated = assess_rule(rule, extension, raw_text, aliases)
+            simulated = assess_rule(rule, extension, raw_text, aliases, filename)
             if simulated and simulated.matched:
                 exclusions.append(f'{rule.rule_row} | {rule.client} | {rule.document_type}: '
                                   'IDENTIFIER TOO SHORT (minimum 4 characters). '
@@ -706,15 +965,15 @@ def identification_diagnostics(rules: list[Rule], extension: str, raw_text: str,
         if len(exclusions) > 25:
             lines.append(f'{len(exclusions)-25} additional exclusions omitted')
     return lines
-
-
+ 
+ 
 def evaluate_rule(rule: Rule, extension: str, raw_text: str,
-                  aliases: dict[str, list[str]]) -> tuple[bool, str]:
+                  aliases: dict[str, list[str]], filename: str = '') -> tuple[bool, str]:
     """Backward-compatible helper: only identify automatic matches."""
-    assessment = assess_rule(rule, extension, raw_text, aliases)
+    assessment = assess_rule(rule, extension, raw_text, aliases, filename)
     return ((True, assessment.evidence) if assessment and assessment.auto_eligible else (False, ''))
-
-
+ 
+ 
 def approve_review_item(item: Item) -> None:
     """User must confirm manually in GUI; never infer this decision automatically."""
     if item.status != 'REVIEW':
@@ -729,8 +988,8 @@ def approve_review_item(item: Item) -> None:
     item.reviewed_at = datetime.now().astimezone().isoformat(timespec='seconds')
     item.status = 'APPROVED'
     item.reason = 'Manually approved suggested destination; ' + item.original_review_reason
-
-
+ 
+ 
 def reject_review_item(item: Item) -> None:
     """Rejecting retains the original source, including when no destination exists."""
     if item.status != 'REVIEW':
@@ -741,18 +1000,18 @@ def reject_review_item(item: Item) -> None:
     item.reviewed_at = datetime.now().astimezone().isoformat(timespec='seconds')
     item.status = 'REJECTED'
     item.reason = 'Manually rejected; ' + item.original_review_reason
-
-
+ 
+ 
 def safe_filename(name: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .')
     if not name or name.casefold().split('.')[0] in {'con','prn','aux','nul','com1','lpt1'}:
         raise ValueError('Unsafe target filename')
     return name[:190].rstrip(' .')
-
-
+ 
+ 
 def _number_payroll_collisions(group: list[Item], all_items: list[Item]) -> None:
     """Resolve distinct payroll artifacts only; hold identical duplicates.
-
+ 
     Name allocation is based on immutable source hashes, not file listing order.
     We also hash existing name variants to avoid refiling the same download.
     No preexisting destination is overwritten, including under parallel runs.
@@ -804,16 +1063,16 @@ def _number_payroll_collisions(group: list[Item], all_items: list[Item]) -> None
             it.reason='Too many payroll destination collisions; review required'
             it.target_path=''
             it.target_filename=''
-
-
+ 
+ 
 def inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
         return True
     except ValueError:
         return False
-
-
+ 
+ 
 def destination(rule: Rule, original: Path, dest_root: Path, allow_absolute: bool,
                 period: PeriodChoice | None = None, fiscal_start_month: int = 1,
                 month_style: str = '##-MMM', post_month_folder: str = '',
@@ -866,8 +1125,8 @@ def destination(rule: Rule, original: Path, dest_root: Path, allow_absolute: boo
         raise ReviewNeeded('Rename prefix too long or not usable')
     new_name = safe_filename(prefix + date_suffix) + original.suffix.lower()
     return target_folder / new_name, base, year_name, month_name
-
-
+ 
+ 
 def ensure_separate_destination(target: Path, base: Path, source: Path,
                                 brain: Path, reports: Path) -> None:
     # The broad approved storage root may contain the Stomach and Brain, but
@@ -884,27 +1143,164 @@ def ensure_separate_destination(target: Path, base: Path, source: Path,
         raise ValueError('PathTbl destination points at or contains the Brain folder; choose a client-specific Pathway')
     if target.resolve() == brain.resolve():
         raise ValueError('PathTbl destination would overwrite the Brain workbook')
-
-
+ 
+ 
 def _check_folder_component(value: str, label: str) -> None:
     if (not value or value in ('.', '..') or '/' in value or '\\' in value
             or value != value.strip(' .') or re.search(r'[<>:"|?*\x00-\x1f]', value)
             or value.casefold().split('.')[0] in {'con','prn','aux','nul','com1','lpt1'}):
         raise ValueError(f'{label} is not a safe single Windows folder name')
-
-
+ 
+ 
 def file_hash(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open('rb') as f:
         for part in iter(lambda: f.read(1024 * 1024), b''):
             digest.update(part)
     return digest.hexdigest()
-
-
+ 
+ 
 def resolve_path(base: Path, p: str) -> Path:
     """Relative paths in settings resolve from app folder, absolute work paths remain unchanged."""
     return (Path(os.path.expandvars(p)) if Path(os.path.expandvars(p)).is_absolute()
             else base / os.path.expandvars(p)).resolve()
+ 
+ 
+# --------------------------------------------------------------------------
+# v1.4: scan only recent files (back to a date, or since the last finalized sort)
+# --------------------------------------------------------------------------
+STATE_FILE = APP_ROOT / 'sorter_state.json'
+DATE_FILTER_MODES = ('all', 'since_date', 'since_last_run')
+
+
+def downloads_folder() -> Path:
+    """The user's real Downloads folder.
+
+    Asks Windows for the Downloads known-folder so OneDrive/IT folder
+    redirection is respected; falls back to ~/Downloads anywhere else.
+    """
+    if os.name == 'nt':
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class GUID(ctypes.Structure):
+                _fields_ = [('Data1', wintypes.DWORD), ('Data2', wintypes.WORD),
+                            ('Data3', wintypes.WORD), ('Data4', ctypes.c_ubyte * 8)]
+            # FOLDERID_Downloads = {374DE290-123F-4565-9164-39C4925E467B}
+            guid = GUID(0x374DE290, 0x123F, 0x4565,
+                        (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+            fn = ctypes.windll.shell32.SHGetKnownFolderPath
+            fn.argtypes = [ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE,
+                           ctypes.POINTER(ctypes.c_wchar_p)]
+            out = ctypes.c_wchar_p()
+            if fn(ctypes.byref(guid), 0, None, ctypes.byref(out)) == 0 and out.value:
+                found = Path(out.value)
+                ctypes.windll.ole32.CoTaskMemFree(out)
+                if found.is_dir():
+                    return found
+        except Exception:
+            pass
+    return Path.home() / 'Downloads'
+
+
+def file_stamp(st: os.stat_result) -> float:
+    """When a file 'arrived': the newer of its created and modified times.
+
+    Created time only exists on Windows/macOS (st_ctime on Linux is a metadata
+    change time), so elsewhere only the modified time is used. Taking the newer
+    of the two catches both a fresh download and an old file that was re-saved,
+    for example after running Recognize Text in Acrobat.
+    """
+    created = getattr(st, 'st_birthtime', None)
+    if created is None and os.name == 'nt':
+        created = st.st_ctime
+    return max(st.st_mtime, created or 0.0)
+
+
+def parse_since_date(text: str) -> datetime:
+    value = (text or '').strip()
+    for fmt in ('%Y-%m-%d', '%m/%d/%Y', '%m/%d/%y', '%m-%d-%Y'):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    raise ValueError('Date filter: enter the "newer than" date as YYYY-MM-DD or MM/DD/YYYY.')
+
+
+def _state_key(source: Path) -> str:
+    return os.path.normcase(str(Path(source).resolve())).casefold()
+
+
+def _load_state() -> dict:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def last_run_for(source: Path) -> Optional[datetime]:
+    """When the last *finalized* sort of this folder began (None if never)."""
+    runs = _load_state().get('last_run', {})
+    raw = runs.get(_state_key(source)) if isinstance(runs, dict) else None
+    try:
+        return datetime.fromisoformat(raw).astimezone() if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+def record_run(source: Path, when_iso: str) -> None:
+    state = _load_state()
+    runs = state.get('last_run')
+    if not isinstance(runs, dict):
+        runs = state['last_run'] = {}
+    runs[_state_key(source)] = when_iso
+    temp = STATE_FILE.with_suffix('.json.tmp')
+    temp.write_text(json.dumps(state, indent=2), encoding='utf-8')
+    temp.replace(STATE_FILE)  # atomic: never leaves a half-written state file
+
+
+def compute_cutoff(settings: dict, source: Path,
+                   now: Optional[datetime] = None) -> tuple[Optional[float], str]:
+    """Return (cutoff as epoch seconds or None, plain-English note)."""
+    mode = str(settings.get('date_filter_mode') or 'all').strip().lower()
+    now = now or datetime.now().astimezone()
+    if mode == 'all':
+        return None, ''
+    if mode == 'since_date':
+        start = parse_since_date(settings.get('date_filter_since', ''))
+        return start.timestamp(), f'Only files saved or created on/after {start:%Y-%m-%d}.'
+    if mode == 'since_last_run':
+        last = last_run_for(source)
+        if last is not None:
+            return last.timestamp(), f'Only files new since the last finalized sort ({last:%Y-%m-%d %H:%M}).'
+        try:
+            days = int(settings.get('first_run_lookback_days', 30))
+        except (TypeError, ValueError):
+            days = 30
+        days = min(max(days, 1), 3650)
+        start = now - timedelta(days=days)
+        return start.timestamp(), (f'No earlier sort recorded for this folder, so looking back {days} days '
+                                   f'(since {start:%Y-%m-%d}).')
+    raise ValueError(f'Unknown date_filter_mode {mode!r}; use one of {", ".join(DATE_FILTER_MODES)}')
+
+
+def source_folder_for(settings: dict) -> Path:
+    """The folder preview() will scan: Settings override, else the Brain's Source_Folder cell."""
+    override = settings.get('source_override', '').strip()
+    named = ''
+    if not override:
+        brain = resolve_path(APP_ROOT, settings['brain_path'])
+        wb = load_workbook(brain, read_only=False, data_only=True, keep_links=False)
+        try:
+            named = read_named_source(wb)
+        finally:
+            wb.close()
+    chosen = override or named or settings.get('source_folder', '').strip()
+    if not chosen:
+        raise ValueError('No source folder is configured')
+    return resolve_path(APP_ROOT, chosen)
 
 
 def preview(settings: dict, trust_mode: bool = False, today: date | None = None) -> Plan:
@@ -932,10 +1328,26 @@ def preview(settings: dict, trust_mode: bool = False, today: date | None = None)
     if inside(source, reports) or source == reports:
         raise ValueError('Stomach and Reports folders must be separate.')
     aliases = {normalize(k): v for k, v in settings.get('document_type_aliases', {}).items()}
+    # The scan start time (not the finish time) becomes the next "last run", so a
+    # file that lands while you are reviewing is never skipped next time.
+    scan_started = datetime.now().astimezone()
+    cutoff, filter_note = compute_cutoff(settings, source, scan_started)
+    ignore_unsupported = bool(settings.get('ignore_unsupported_types', False))
+    skipped_by_date = skipped_unsupported = 0
     items: list[Item] = []
     for path in sorted(source.iterdir(), key=lambda p: p.name.casefold()):
         if not path.is_file() or path.name.startswith('~$'):
             continue
+        if ignore_unsupported and path.suffix.lower() not in SUPPORTED_TYPES:
+            skipped_unsupported += 1
+            continue
+        if cutoff is not None:
+            try:
+                if file_stamp(path.stat()) < cutoff:
+                    skipped_by_date += 1
+                    continue
+            except OSError:
+                pass  # cannot read its timestamp: keep it so the normal path reports the problem
         item = Item(source_filename=path.name, source_path=str(path), status='REVIEW')
         try:
             st = path.stat()
@@ -945,16 +1357,18 @@ def preview(settings: dict, trust_mode: bool = False, today: date | None = None)
             else:
                 raw = extract_document(path, enable_ocr=bool(settings.get('enable_ocr', False)))
                 if len(normalize(raw)) < 10:
-                    item.reason = 'Document has too little readable text. PDF may need local OCR or a readable export.'
+                    item.reason = ('Document has too little readable text. PDF may need local OCR or a readable export '
+                                   '(in Acrobat: Recognize Text, then save).')
                 else:
-                    assessments = [a for r in rules if (a := assess_rule(r, path.suffix.lower(), raw, aliases))]
+                    assessments = [a for r in rules if (a := assess_rule(r, path.suffix.lower(), raw, aliases, path.name))]
                     auto = [a for a in assessments if a.auto_eligible]
                     # A document containing *multiple different known IDs* is
                     # dangerous even when only one rule otherwise qualifies.
-                    found_identifiers = {compact(a.rule.identifier) for a in assessments
+                    found_identifiers = {rule_identity(a.rule) for a in assessments
                                          if a.identifier_matched}
                     chosen = None
                     is_auto = False
+                    disambiguation_note = ''
                     # If compact identifiers collide, exact formatting or a
                     # distinctive configured phrase can break the tie.
                     if len(auto)>1:
@@ -965,9 +1379,23 @@ def preview(settings: dict, trust_mode: bool = False, today: date | None = None)
                         elif len(extras)==1:
                             auto=extras
                     if len(found_identifiers)>1:
-                        selected=csv_primary_account_match(path,auto) if path.suffix.lower()=='.csv' else None
+                        ext_l=path.suffix.lower()
+                        # A row that matched through its File Name Identifier cannot be separated from a
+                        # competing row by page headers or transfer lines, so never auto-pick between them.
+                        uses_file_name=any(a.rule.file_name_identifier for a in assessments if a.identifier_matched)
+                        selected=(None if uses_file_name else
+                                  csv_primary_account_match(path,auto) if ext_l=='.csv' else None)
+                        if ext_l=='.pdf' and not uses_file_name:
+                            # Page header, then the 'Account Number:' page label, then transfer lines.
+                            selected,how=resolve_primary_pdf_account(
+                                path,raw,[a for a in assessments if a.identifier_matched],auto)
+                            if selected and how!=PAGE_HEADER_BASIS:
+                                disambiguation_note='Primary account chosen by context: '+how
                         if selected:
                             auto=[selected]
+                        elif uses_file_name:
+                            auto=[]
+                            item.reason='Multiple Brain identifiers found; verify primary account/client'
                         else:
                             keys={(route_norm(a.rule.client),route_norm(a.rule.document_type)) for a in auto}
                             matched_clients={route_norm(a.rule.client) for a in assessments if a.identifier_matched}
@@ -1013,9 +1441,11 @@ def preview(settings: dict, trust_mode: bool = False, today: date | None = None)
                     if chosen:
                         rule = chosen.rule
                         item.client, item.document_type, item.rule_row = rule.client, rule.document_type, rule.rule_row
-                        item.match_evidence = chosen.evidence
+                        item.match_evidence = chosen.evidence + (('; ' + disambiguation_note) if disambiguation_note else '')
                         item.auto_identified = is_auto
-                        why_review = ('Identifier missing or not found in document; accountant verification required'
+                        why_review = (('Identifier missing or not found in document or file name; accountant verification required'
+                                       if rule.file_name_identifier else
+                                       'Identifier missing or not found in document; accountant verification required')
                                       if not chosen.identifier_matched else
                                       'Identifier found, but no independent second matching field')
                         try:
@@ -1098,14 +1528,16 @@ def preview(settings: dict, trust_mode: bool = False, today: date | None = None)
                 _number_payroll_collisions([it], items)
     return Plan(str(brain), file_hash(brain), str(source), str(dest_root), str(reports),
                 len(rules), items, routes, '', '', fiscal_by_client, True,
-                settings.get('default_month_style', '##-MMM'), rules)
-
-
-
+                settings.get('default_month_style', '##-MMM'), rules,
+                scan_started=scan_started.isoformat(timespec='seconds'), filter_note=filter_note,
+                skipped_by_date=skipped_by_date, skipped_unsupported=skipped_unsupported)
+ 
+ 
+ 
 def propose_correction(plan: Plan, item: Item, client: str, document_type: str,
                        year: int, month: int, notes: str, day: int | None = None) -> Item:
     """Prepare, without committing, a verified-human correction to be reviewed in GUI.
-
+ 
     The human selects named categories; the bot computes the actual pathname.
     Unmatched identity is permitted only as an explicit manual override.
     """
@@ -1176,16 +1608,16 @@ def propose_correction(plan: Plan, item: Item, client: str, document_type: str,
     adjusted.reviewed_at = datetime.now().astimezone().isoformat(timespec='seconds')
     adjusted.reason = f'MANUAL ROUTE CORRECTION ({adjusted.review_notes}); original: {adjusted.original_review_reason}'
     return adjusted
-
-
+ 
+ 
 def protect_csv(value) -> str:
     """Prevent formula interpretation when audit CSVs are opened in Excel."""
     v = str(value if value is not None else '')
     if v and (v[0] in '=+@' or (v[0] == '-' and not v.startswith('->')) or v[0] in '\t\r\n'):
         return "'" + v
     return v
-
-
+ 
+ 
 def write_report(folder: Path, rows: list[dict], run_id: str, label: str) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f'{run_id}_{label}.csv'
@@ -1195,15 +1627,15 @@ def write_report(folder: Path, rows: list[dict], run_id: str, label: str) -> Pat
         for row in rows:
             writer.writerow({k: protect_csv(row.get(k, '')) for k in CSV_COLUMNS})
     return file
-
-
+ 
+ 
 def save_preview(plan: Plan) -> Path:
     run_id = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     rows = [{**asdict(item), 'timestamp': datetime.now().isoformat(timespec='seconds'), 'run_id': run_id}
             for item in plan.items]
     return write_report(Path(plan.reports_folder), rows, run_id, 'PREVIEW')
-
-
+ 
+ 
 def execute(plan: Plan) -> tuple[Path, Path, dict]:
     """Move READY and manually APPROVED items; log REJECTED decisions without moving."""
     if file_hash(Path(plan.brain_path)) != plan.brain_hash:
@@ -1332,9 +1764,18 @@ def execute(plan: Plan) -> tuple[Path, Path, dict]:
                    'document_type': r['document_type'], 'matched_attributes': r['match_evidence'],
                    'sha256': r['sha256'], 'reason': r['reason']}
             writer.writerow({k: protect_csv(v) for k,v in row.items()})
+    # Remember when this scan began so "since last run" picks up from here. If the
+    # state file cannot be written, the next run just looks further back (the safe
+    # direction), so this never blocks or undoes a completed sort.
+    if plan.scan_started:
+        try:
+            record_run(Path(plan.source), plan.scan_started)
+        except OSError:
+            pass
     return report_path, history_path, counts
-
-
+ 
+ 
 def load_settings(settings_file: Path = APP_ROOT / 'settings.json') -> dict:
     with settings_file.open(encoding='utf-8') as f:
         return json.load(f)
+ 

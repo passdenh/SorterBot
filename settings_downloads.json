@@ -1,0 +1,26 @@
+{
+  "brain_path": "C:/Users/dpassmore/Python Scripts/Sorter Brain.xlsx",
+  "source_override": "C:\\Users\\dpassmore\\Downloads",
+  "source_folder": "",
+  "destination_root": "C:/Users/dpassmore/OneDrive - G&A Partners",
+  "reports_folder": "C:/Users/dpassmore/OneDrive - G&A Partners/Desktop/Sorter Mouth",
+  "default_month_style": "##-MMM",
+  "default_trust_mode": false,
+  "allow_absolute_paths": true,
+  "document_type_aliases": {
+    "bank statement": [
+      "account statement",
+      "monthly statement"
+    ],
+    "payroll register": [
+      "payroll report"
+    ]
+  },
+  "enable_ocr": true,
+  "trust_previous_month_approved_rule_ids": [],
+  "payroll_numbered_suffixes_enabled": true,
+  "date_filter_mode": "since_last_run",
+  "date_filter_since": "",
+  "first_run_lookback_days": 1,
+  "ignore_unsupported_types": true
+}
